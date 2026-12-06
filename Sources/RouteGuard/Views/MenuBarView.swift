@@ -1,0 +1,264 @@
+import AppKit
+import RouteGuardCore
+import SwiftUI
+
+public struct MenuBarView: View {
+    @ObservedObject public var coordinator: AppCoordinator
+    @Environment(\.openWindow) private var openWindow
+
+    public init(coordinator: AppCoordinator) {
+        self.coordinator = coordinator
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            statusHeader
+            Divider()
+            coreTogglesSection
+            Divider()
+            fencedAppsSection
+            Divider()
+            footerActions
+        }
+        .frame(width: 340)
+        .onAppear {
+            coordinator.openMainWindowAction = {
+                openWindow(id: "main")
+            }
+        }
+    }
+
+    // MARK: - Top Status Header
+
+    private var statusHeader: some View {
+        let eval = coordinator.protectionEvaluation
+        return HStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(eval.statusLight.swiftUIColor.opacity(0.2))
+                    .frame(width: 26, height: 26)
+                Circle()
+                    .fill(eval.statusLight.swiftUIColor)
+                    .frame(width: 11, height: 11)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("RouteFence 线路围栏")
+                        .font(.system(size: 12, weight: .semibold))
+                    Spacer()
+                    Text(vpnTagText)
+                        .font(.system(size: 10, weight: .medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(vpnTagColor.opacity(0.15), in: Capsule())
+                        .foregroundStyle(vpnTagColor)
+                }
+
+                Text(coordinator.menuBarSummaryHeadline)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(eval.statusLight.swiftUIColor)
+
+                if !eval.detail.isEmpty {
+                    Text(eval.detail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+    }
+
+    private var vpnTagText: String {
+        if coordinator.health.coreReachable && coordinator.health.tunInterfaceActive {
+            return coordinator.health.rulesValid && coordinator.health.isRuleMode ? "VPN 在线" : "VPN 开·规则异常"
+        }
+        if coordinator.protectionEvaluation.isGuardianActivelyBlocking {
+            return "守护封闭中"
+        }
+        return "VPN 离线"
+    }
+
+    private var vpnTagColor: Color {
+        if coordinator.health.coreReachable && coordinator.health.tunInterfaceActive {
+            return (coordinator.health.rulesValid && coordinator.health.isRuleMode) ? .green : .orange
+        }
+        return coordinator.protectionEvaluation.isGuardianActivelyBlocking ? .purple : .secondary
+    }
+
+    // MARK: - Core Switches
+
+    private var coreTogglesSection: some View {
+        let outboundLabel = coordinator.settings.wgOutboundName.isEmpty
+            ? "未指定出站"
+            : coordinator.settings.wgOutboundName
+
+        return VStack(spacing: 8) {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("围栏总开关")
+                        .font(.system(size: 12.5, weight: .medium))
+                    Text(coordinator.settings.masterEnabled ? "围栏防护已启用" : "已暂停围栏，所有应用恢复默认网络")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { coordinator.settings.masterEnabled },
+                    set: { newValue in
+                        Task { await coordinator.toggleMasterEnabled(newValue) }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("专属线路（\(outboundLabel)）")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1)
+                    Text(coordinator.settings.lineEnabled ? "围栏内应用仅经专属 WireGuard 通行" : "线路已关闭，围栏内应用已封闭断网")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(coordinator.settings.lineEnabled ? Color.secondary : Color.purple)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { coordinator.settings.lineEnabled },
+                    set: { newValue in
+                        Task { await coordinator.toggleLineEnabled(newValue) }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(!coordinator.settings.masterEnabled)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    // MARK: - Quick Fenced Apps List
+
+    private var fencedAppsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("围栏内应用")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                let enabledCount = coordinator.apps.filter(\.enabled).count
+                Text("已加入 \(enabledCount) / \(coordinator.apps.count)")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+
+            if coordinator.apps.isEmpty {
+                VStack(spacing: 4) {
+                    Text("尚未添加围栏内应用")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Button("打开主窗口添加应用") {
+                        openMainWindow()
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11.5))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 18)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        ForEach(coordinator.apps) { app in
+                            menuAppRow(app)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+                }
+                .frame(maxHeight: 260)
+            }
+        }
+    }
+
+    private func menuAppRow(_ app: ManagedApp) -> some View {
+        let badge = coordinator.badge(for: app)
+        let today = coordinator.todayAppSummaries[app.id] ?? TrafficSummary(appID: app.id)
+        let activeConns = coordinator.perAppActiveCounts[app.id] ?? 0
+
+        return HStack(spacing: 8) {
+            AppIconView(bundlePath: app.bundlePath, size: 24)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(app.name)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                    AppBadgePill(badge: badge, compact: true)
+                }
+
+                HStack(spacing: 8) {
+                    Text("↑ \(RouteFenceFormatters.bytes(today.upBytes))  ↓ \(RouteFenceFormatters.bytes(today.downBytes))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Text("· \(activeConns) 连接")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Toggle("", isOn: Binding(
+                get: { app.enabled },
+                set: { newValue in
+                    Task { await coordinator.setAppEnabled(app, enabled: newValue) }
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .help(app.enabled ? "移出围栏" : "加入围栏")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    // MARK: - Footer
+
+    private var footerActions: some View {
+        HStack {
+            Button {
+                openMainWindow()
+            } label: {
+                Label("打开主窗口", systemImage: "macwindow")
+                    .font(.system(size: 12))
+            }
+            .buttonStyle(.borderless)
+
+            Spacer()
+
+            Button(role: .destructive) {
+                NSApp.terminate(nil)
+            } label: {
+                Text("退出 RouteFence (⌘Q)")
+                    .font(.system(size: 12))
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private func openMainWindow() {
+        openWindow(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}

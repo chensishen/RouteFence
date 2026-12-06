@@ -300,7 +300,11 @@ final class GuardianDaemon: @unchecked Sendable {
             try? writeSecureFile(jsonData, to: configJSONPath)
         }
 
-        reconcileLocked(trigger: "ipc-sync", previousConfigOverride: previousConfig)
+        reconcileLocked(
+            trigger: "ipc-sync",
+            isConfigSync: true,
+            previousConfigBeforeSync: previousConfig
+        )
 
         return GuardianIPCResponse(
             requestID: requestID,
@@ -313,22 +317,38 @@ final class GuardianDaemon: @unchecked Sendable {
         engineQueue.async { [weak self] in
             guard let self else { return }
             guard !self.isShuttingDown else { return }
+
             if Date() < self.suppressRouteEventsUntil {
-                return
+                // 绝不因抑制窗口忽略真实的 Clash TUN 离线事件（RTM_DELADDR / RTM_IFINFO 等）：
+                // 若围栏启用且当前未处于阻断态，一旦实时 Clash TUN 消失必须立刻接管阻断。
+                let protectionActive = (self.currentConfig?.masterEnabled == true)
+                    && !(self.currentConfig?.enabledApps.isEmpty ?? true)
+                let liveClashTUNMissing = protectionActive
+                    && self.currentState != .blocking
+                    && !TUNInterfaceInspector.isTUNInterfaceActive()
+                if !liveClashTUNMissing {
+                    return
+                }
             }
             self.reconcileLocked(trigger: "pf_route:\(event.rawValue)")
         }
     }
 
-    private func reconcileLocked(trigger: String, previousConfigOverride: GuardianConfig? = nil) {
+    private func reconcileLocked(
+        trigger: String,
+        isConfigSync: Bool = false,
+        previousConfigBeforeSync: GuardianConfig? = nil
+    ) {
         guard !isShuttingDown, let config = currentConfig else { return }
 
-        let previousConfig = previousConfigOverride ?? config
+        let previousConfigForDecision: GuardianConfig? = isConfigSync
+            ? previousConfigBeforeSync
+            : config
         let liveTUNActive = TUNInterfaceInspector.isTUNInterfaceActive()
 
         let decision = GuardianDecisionEngine.evaluate(
             previousState: currentState,
-            previousConfig: previousConfigOverride == nil ? currentConfig : previousConfig,
+            previousConfig: previousConfigForDecision,
             nextConfig: config,
             liveTUNActive: liveTUNActive
         )
@@ -367,13 +387,20 @@ final class GuardianDaemon: @unchecked Sendable {
 
         switch decision.targetState {
         case .paused:
-            transitionToPausedLocked(shouldFlushDNS: decision.shouldFlushDNS)
+            transitionToPausedLocked(
+                wasBlocking: previousState == .blocking,
+                shouldFlushDNS: decision.shouldFlushDNS
+            )
 
         case .yieldedToVPN:
-            transitionToYieldedLocked(shouldFlushDNS: decision.shouldFlushDNS)
+            transitionToYieldedLocked(
+                wasBlocking: previousState == .blocking,
+                shouldFlushDNS: decision.shouldFlushDNS
+            )
 
         case .blocking:
             transitionToBlockingLocked(
+                trigger: trigger,
                 wasAlreadyBlocking: previousState == .blocking,
                 rulesChanged: rulesChanged,
                 activeConfigChanged: activeConfigChanged,
@@ -382,12 +409,20 @@ final class GuardianDaemon: @unchecked Sendable {
         }
 
         updatedAt = Date()
-        _ = trigger
     }
 
-    private func transitionToPausedLocked(shouldFlushDNS: Bool) {
-        suppressRouteEventsUntil = Date().addingTimeInterval(0.35)
-        routeController.disengageAllRoutes()
+    private func transitionToPausedLocked(wasBlocking: Bool, shouldFlushDNS: Bool) {
+        let needsRouteCleanup = wasBlocking
+            || routesInstalled
+            || routeController.hasInstalledIPv4Routes
+            || routeController.hasInstalledIPv6Routes
+            || tunActive
+
+        if needsRouteCleanup {
+            suppressRouteEventsUntil = Date().addingTimeInterval(0.25)
+            routeController.disengageAllRoutes()
+            suppressRouteEventsUntil = Date().addingTimeInterval(0.15)
+        }
         routesInstalled = false
         ipv6RoutesInstalled = false
         tunActive = false
@@ -396,14 +431,23 @@ final class GuardianDaemon: @unchecked Sendable {
         currentState = .paused
         lastError = nil
 
-        if shouldFlushDNS {
+        if shouldFlushDNS || wasBlocking {
             routeController.flushSystemDNSCache()
         }
     }
 
-    private func transitionToYieldedLocked(shouldFlushDNS: Bool) {
-        suppressRouteEventsUntil = Date().addingTimeInterval(0.35)
-        routeController.disengageAllRoutes()
+    private func transitionToYieldedLocked(wasBlocking: Bool, shouldFlushDNS: Bool) {
+        let needsRouteCleanup = wasBlocking
+            || routesInstalled
+            || routeController.hasInstalledIPv4Routes
+            || routeController.hasInstalledIPv6Routes
+            || tunActive
+
+        if needsRouteCleanup {
+            suppressRouteEventsUntil = Date().addingTimeInterval(0.25)
+            routeController.disengageAllRoutes()
+            suppressRouteEventsUntil = Date().addingTimeInterval(0.15)
+        }
         routesInstalled = false
         ipv6RoutesInstalled = false
         tunActive = false
@@ -413,18 +457,20 @@ final class GuardianDaemon: @unchecked Sendable {
         currentState = .yieldedToVPN
         lastError = nil
 
-        if shouldFlushDNS {
+        if shouldFlushDNS || wasBlocking {
             routeController.flushSystemDNSCache()
         }
     }
 
     private func transitionToBlockingLocked(
+        trigger: String,
         wasAlreadyBlocking: Bool,
         rulesChanged: Bool,
         activeConfigChanged: Bool,
         shouldFlushDNS: Bool
     ) {
         let mihomoAlive = mihomoProcess?.isRunning == true
+        var guardianUTUN: String?
 
         if wasAlreadyBlocking && mihomoAlive && mihomoMode == .active {
             // 已在阻断态且 mihomo 存活：避免整包重启造成无规则窗口
@@ -438,13 +484,26 @@ final class GuardianDaemon: @unchecked Sendable {
                     startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
                 }
             }
+            guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 3.5)
+        } else if mihomoAlive && mihomoMode == .idle {
+            // 极速快路径：嵌入式 mihomo 已在 IDLE 热备，优先通过 PUT /configs?force=true 热切至 ACTIVE，
+            // 最小化 Clash 切换或掉线时的守护接管窗口；若热切未能在 0.8s 内拉起守护 utun 则自动回退重启。
+            if reloadMihomoConfigViaController(configPath: activeMihomoConfigPath) {
+                mihomoMode = .active
+                guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 0.8)
+            }
+            if guardianUTUN == nil {
+                startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
+                guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 3.5)
+            }
         } else {
-            // 从 IDLE / paused / 崩溃恢复进入 ACTIVE 阻断态
+            // 从 paused / stopped / 崩溃恢复进入 ACTIVE 阻断态
             startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
+            guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 3.5)
         }
 
         // 等待守护 TUN (198.20.0.1) 就绪
-        guard let guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 3.5) else {
+        guard let activeGuardianUTUN = guardianUTUN else {
             // Fail-Safe：守护 TUN 启动失败时立即卸载全部覆盖路由并刷新 DNS，绝不连带影响围栏外应用
             failSafeDisengageLocked(reason: "Guardian TUN failed to become active within timeout; routes disengaged for fail-safe")
             return
@@ -458,15 +517,33 @@ final class GuardianDaemon: @unchecked Sendable {
 
         tunActive = true
 
-        // 安装非冲突 +1 bit 拆分覆盖路由（若尚未安装或接口名变动或刚切入 blocking）
-        if !routesInstalled || !wasAlreadyBlocking {
+        // 安装或修复非冲突 +1 bit 拆分覆盖路由：
+        // 1) 尚未安装或刚切入 blocking
+        // 2) 守护 utun 接口名变动（例如重载后 utun4 -> utun5）
+        // 3) 宿主机非 TUN IPv6 默认路由出现/消失导致 IPv6 覆盖路由需同步
+        // 4) PF_ROUTE / 周期对账发现内核路由表中有守护路由丢失或指向异常接口
+        let interfaceChanged = routeController.installedInterfaceName != activeGuardianUTUN
+        let needsIPv6Sync = wasAlreadyBlocking && routesInstalled
+            && (routeController.hasNonTUNIPv6DefaultRoute() != ipv6RoutesInstalled)
+        let shouldAuditKernelRoutes = wasAlreadyBlocking && routesInstalled && !interfaceChanged
+            && (trigger.hasPrefix("pf_route:") || trigger == "periodic-timer")
+        let routesMissingInKernel = shouldAuditKernelRoutes
+            && !routeController.areIPv4OverrideRoutesIntact(interfaceName: activeGuardianUTUN)
+
+        if !routesInstalled || !wasAlreadyBlocking || interfaceChanged || needsIPv6Sync || routesMissingInKernel {
             suppressRouteEventsUntil = Date().addingTimeInterval(0.4)
-            let outcome = routeController.installOverrideRoutes(interfaceName: guardianUTUN)
+            let outcome = routeController.installOverrideRoutes(
+                interfaceName: activeGuardianUTUN,
+                preferChangeFirst: routesInstalled && interfaceChanged
+            )
+            suppressRouteEventsUntil = Date().addingTimeInterval(0.2)
             if outcome.ipv4Installed {
                 routesInstalled = true
                 ipv6RoutesInstalled = outcome.ipv6Installed
                 currentState = .blocking
-                lastError = nil
+                lastError = outcome.failedCIDRs.isEmpty
+                    ? nil
+                    : "IPv6 override route partial failure: \(outcome.failedCIDRs.joined(separator: ", "))"
             } else {
                 failSafeDisengageLocked(
                     reason: "Failed to install override routes (\(outcome.failedCIDRs.joined(separator: ", "))); disengaged for fail-safe"
@@ -483,13 +560,15 @@ final class GuardianDaemon: @unchecked Sendable {
     }
 
     private func failSafeDisengageLocked(reason: String) {
-        suppressRouteEventsUntil = Date().addingTimeInterval(0.35)
+        suppressRouteEventsUntil = Date().addingTimeInterval(0.25)
         routeController.disengageAllRoutes()
+        suppressRouteEventsUntil = Date().addingTimeInterval(0.15)
         routeController.flushSystemDNSCache()
         stopMihomoLocked()
         routesInstalled = false
         ipv6RoutesInstalled = false
         tunActive = false
+        currentState = .paused
         lastError = reason
     }
 
@@ -531,6 +610,14 @@ final class GuardianDaemon: @unchecked Sendable {
             guard FileManager.default.isExecutableFile(atPath: mihomoBinaryPath) else {
                 stopMihomoLocked()
                 return
+            }
+            if mihomoProcess?.isRunning == true && mihomoMode == .active {
+                // 优先热切 ACTIVE -> IDLE 并验证守护 utun 彻底消失；若未在 0.6s 内卸载则回退重启
+                if reloadMihomoConfigViaController(configPath: idleMihomoConfigPath),
+                   waitForGuardianTUNDisappearLocked(timeoutSeconds: 0.6) {
+                    mihomoMode = .idle
+                    return
+                }
             }
             startMihomoLocked(mode: .idle, configPath: idleMihomoConfigPath)
         case .active:
@@ -607,11 +694,13 @@ final class GuardianDaemon: @unchecked Sendable {
 
             if !expected && (self.currentState == .blocking || self.routesInstalled) {
                 // Fail-Safe：阻断态下 mihomo 意外崩溃，立即卸载所有覆盖路由并刷新 DNS
-                self.suppressRouteEventsUntil = Date().addingTimeInterval(0.35)
+                self.suppressRouteEventsUntil = Date().addingTimeInterval(0.25)
                 self.routeController.disengageAllRoutes()
+                self.suppressRouteEventsUntil = Date().addingTimeInterval(0.15)
                 self.routeController.flushSystemDNSCache()
                 self.routesInstalled = false
                 self.ipv6RoutesInstalled = false
+                self.currentState = .paused
                 self.lastError = "Embedded mihomo exited unexpectedly (status=\(status)); routes disengaged for fail-safe"
                 self.updatedAt = Date()
             }
@@ -636,7 +725,7 @@ final class GuardianDaemon: @unchecked Sendable {
                 if sendLoopbackHTTPRequest(method: "GET", path: "/version", secret: controllerSecret, body: nil) == nil {
                     break
                 }
-                usleep(50_000)
+                usleep(25_000)
             }
         }
     }
@@ -701,9 +790,21 @@ final class GuardianDaemon: @unchecked Sendable {
             if let utun = routeController.findGuardianTUNInterface() {
                 return utun
             }
-            usleep(50_000)
+            usleep(25_000)
         }
+        guard mihomoProcess?.isRunning == true else { return nil }
         return routeController.findGuardianTUNInterface()
+    }
+
+    private func waitForGuardianTUNDisappearLocked(timeoutSeconds: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if routeController.findGuardianTUNInterface() == nil {
+                return true
+            }
+            usleep(25_000)
+        }
+        return routeController.findGuardianTUNInterface() == nil
     }
 
     private func refreshManagedAppsRuleProviderViaController() -> Bool {

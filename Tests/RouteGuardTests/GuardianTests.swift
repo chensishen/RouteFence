@@ -93,6 +93,105 @@ struct GuardianTests {
         #expect(GuardianDecisionEngine.decideState(config: configHealthy, liveTUNActive: false) == .blocking)
     }
 
+    @Test("Transition barrier forces blocking even when VPN, rules, and live TUN are healthy, but respects paused gates")
+    func decisionTransitionBlockingBarrier() {
+        let barrierActive = GuardianConfig(
+            masterEnabled: true,
+            apps: [makeApp()],
+            vpnHealthy: true,
+            expectedRuleProvidersHealthy: true,
+            transitionBlocking: true
+        )
+        #expect(GuardianDecisionEngine.decideState(config: barrierActive, liveTUNActive: true) == .blocking)
+        #expect(GuardianDecisionEngine.decideState(config: barrierActive, liveTUNActive: nil) == .blocking)
+
+        let eval = GuardianDecisionEngine.evaluate(
+            previousState: .yieldedToVPN,
+            previousConfig: GuardianConfig(
+                masterEnabled: true,
+                apps: [makeApp()],
+                vpnHealthy: true,
+                expectedRuleProvidersHealthy: true,
+                transitionBlocking: false
+            ),
+            nextConfig: barrierActive,
+            liveTUNActive: true
+        )
+        #expect(eval.targetState == .blocking)
+        #expect(eval.shouldFlushDNS == true)
+
+        // masterEnabled == false overrides transitionBlocking -> paused
+        let masterDisabled = GuardianConfig(
+            masterEnabled: false,
+            apps: [makeApp()],
+            vpnHealthy: true,
+            expectedRuleProvidersHealthy: true,
+            transitionBlocking: true
+        )
+        #expect(GuardianDecisionEngine.decideState(config: masterDisabled, liveTUNActive: true) == .paused)
+
+        // No enabled apps overrides transitionBlocking -> paused
+        let noEnabledApps = GuardianConfig(
+            masterEnabled: true,
+            apps: [makeApp(enabled: false)],
+            vpnHealthy: true,
+            expectedRuleProvidersHealthy: true,
+            transitionBlocking: true
+        )
+        #expect(GuardianDecisionEngine.decideState(config: noEnabledApps, liveTUNActive: true) == .paused)
+    }
+
+    @Test("shouldFlushDNS triggers when transitionBlocking flips from true to false")
+    func dnsFlushOnTransitionBlockingRelease() {
+        let barrierOn = GuardianConfig(
+            masterEnabled: true,
+            apps: [makeApp()],
+            vpnHealthy: false,
+            expectedRuleProvidersHealthy: false,
+            transitionBlocking: true
+        )
+        let barrierOffStillBlocking = GuardianConfig(
+            masterEnabled: true,
+            apps: [makeApp()],
+            vpnHealthy: false,
+            expectedRuleProvidersHealthy: false,
+            transitionBlocking: false
+        )
+        let barrierOffHealthy = GuardianConfig(
+            masterEnabled: true,
+            apps: [makeApp()],
+            vpnHealthy: true,
+            expectedRuleProvidersHealthy: true,
+            transitionBlocking: false
+        )
+
+        // Even if state stays .blocking (switch ended while VPN still unhealthy), releasing barrier flushes DNS
+        #expect(GuardianDecisionEngine.shouldFlushDNS(
+            previousState: .blocking,
+            nextState: .blocking,
+            previousConfig: barrierOn,
+            nextConfig: barrierOffStillBlocking
+        ) == true)
+
+        // Steady-state transitionBlocking == true does not spuriously flush DNS
+        #expect(GuardianDecisionEngine.shouldFlushDNS(
+            previousState: .blocking,
+            nextState: .blocking,
+            previousConfig: barrierOn,
+            nextConfig: barrierOn
+        ) == false)
+
+        // Releasing barrier into healthy VPN yields to VPN and flushes DNS
+        let decision = GuardianDecisionEngine.evaluate(
+            previousState: .blocking,
+            previousConfig: barrierOn,
+            nextConfig: barrierOffHealthy,
+            liveTUNActive: true
+        )
+        #expect(decision.targetState == .yieldedToVPN)
+        #expect(decision.shouldFlushDNS == true)
+    }
+
     // MARK: - 2. GuardianDecisionEngine DNS Flush Triggers
 
     @Test("shouldFlushDNS triggers on entering or leaving blocking state")
@@ -218,6 +317,51 @@ struct GuardianTests {
         // Non-loopback clashAPIURL rejected
         #expect(clean.clashAPIURL.isEmpty)
         #expect(clean.flushDNSNonce == 0)
+        #expect(clean.transitionBlocking == false)
+    }
+
+    @Test("GuardianConfig decodes legacy JSON without transitionBlocking and preserves transitionBlocking through sanitized()")
+    func configTransitionBlockingCodableAndSanitized() throws {
+        // Legacy IPC frame omitting transitionBlocking
+        let legacyJSON = """
+        {
+            "masterEnabled": true,
+            "allowLAN": false,
+            "apps": [
+                {
+                    "id": "chrome",
+                    "name": "Google Chrome",
+                    "bundlePath": "/Applications/Google Chrome.app",
+                    "extraPaths": [],
+                    "enabled": true
+                }
+            ],
+            "vpnHealthy": true,
+            "clashAPIURL": "http://127.0.0.1:9090",
+            "expectedRuleProvidersHealthy": true,
+            "flushDNSNonce": 4
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(GuardianConfig.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.transitionBlocking == false)
+        #expect(decodedLegacy.masterEnabled == true)
+        #expect(decodedLegacy.flushDNSNonce == 4)
+
+        // Round-trip with transitionBlocking == true and preservation across sanitized()
+        let activeBarrier = GuardianConfig(
+            masterEnabled: true,
+            allowLAN: true,
+            apps: [makeApp()],
+            vpnHealthy: true,
+            clashAPIURL: "http://127.0.0.1:9090",
+            expectedRuleProvidersHealthy: true,
+            flushDNSNonce: 7,
+            transitionBlocking: true
+        )
+        let encoded = try JSONEncoder().encode(activeBarrier)
+        let decodedModern = try JSONDecoder().decode(GuardianConfig.self, from: encoded)
+        #expect(decodedModern.transitionBlocking == true)
+        #expect(decodedModern.sanitized().transitionBlocking == true)
     }
 
     // MARK: - 4. GuardianConfigGenerator
@@ -393,6 +537,65 @@ struct GuardianTests {
         #expect(GuardianRouteTable.ipv6OverrideCIDRs == ["::/2", "4000::/2", "8000::/2", "c000::/2"])
         for v6 in GuardianRouteTable.ipv6OverrideCIDRs {
             #expect(v6.hasSuffix("/2"))
+        }
+    }
+
+    @Test("GuardianRouteTable.ipv4OverrideCIDRs exhaustively covers all public IPv4 ranges including Chrome bypass IPs and excludes 0/8, 127/8, 224/4")
+    func routeTableExhaustiveIPv4Coverage() {
+        struct IPv4CIDRRange {
+            let cidr: String
+            let start: UInt32
+            let end: UInt32
+            let prefix: Int
+        }
+
+        let ranges: [IPv4CIDRRange] = GuardianRouteTable.ipv4OverrideCIDRs.map { cidr in
+            let parts = cidr.split(separator: "/")
+            let ipVal = ipv4ToUInt32(String(parts[0]))
+            let prefix = Int(parts[1])!
+            let mask: UInt32 = prefix == 32 ? 0xFFFF_FFFF : (~UInt32(0) << (32 - prefix))
+            let start = ipVal & mask
+            let end = start | ~mask
+            return IPv4CIDRRange(cidr: cidr, start: start, end: end, prefix: prefix)
+        }
+
+        func matchingCIDRs(for ip: UInt32) -> [IPv4CIDRRange] {
+            ranges.filter { ip >= $0.start && ip <= $0.end }
+        }
+
+        // 1. Live Chrome bypass IPs from routeguard.sqlite must be strictly covered
+        let chromeBypassIPs = ["142.250.157.188", "74.125.203.188", "1.1.1.1", "8.8.8.8", "9.9.9.9", "11.0.0.1", "126.255.255.254", "223.255.255.254"]
+        for ipString in chromeBypassIPs {
+            let matches = matchingCIDRs(for: ipv4ToUInt32(ipString))
+            #expect(matches.count == 1, "Expected \(ipString) to be covered by exactly 1 override CIDR")
+        }
+
+        // 2. Verify no two override CIDRs overlap each other
+        for i in 0..<ranges.count {
+            for j in (i + 1)..<ranges.count {
+                let overlaps = ranges[i].start <= ranges[j].end && ranges[j].start <= ranges[i].end
+                #expect(!overlaps, "CIDRs \(ranges[i].cidr) and \(ranges[j].cidr) must not overlap")
+            }
+        }
+
+        // 3. Exhaustively sweep every first octet 0...255 across sub-octet boundaries (0, 1, 127, 128, 254, 255)
+        let sampleSecondOctets: [UInt32] = [0, 1, 16, 31, 127, 128, 168, 254, 255]
+        for firstOctet in UInt32(0)...UInt32(255) {
+            for secondOctet in sampleSecondOctets {
+                let ip = (firstOctet << 24) | (secondOctet << 16) | (1 << 8) | 1
+                let matches = matchingCIDRs(for: ip)
+
+                if firstOctet == 0 || firstOctet == 127 || firstOctet >= 224 {
+                    // 0.0.0.0/8 (DHCP), 127.0.0.0/8 (Loopback), 224.0.0.0/4 (Multicast), 240.0.0.0/4 (Reserved) MUST be excluded
+                    #expect(matches.isEmpty, "Excluded IP \(firstOctet).\(secondOctet).1.1 must NOT match any override CIDR")
+                } else if firstOctet == 10 {
+                    // 10.0.0.0/8 RFC1918 LAN is intentionally excluded
+                    #expect(matches.isEmpty, "10.0.0.0/8 LAN IP must NOT match override CIDR")
+                } else {
+                    // Every single remaining octet 1..223 (including all public routable IPv4 space) MUST be covered by exactly 1 CIDR
+                    #expect(matches.count == 1, "Public IP \(firstOctet).\(secondOctet).1.1 must be covered without gap")
+                }
+            }
         }
     }
 

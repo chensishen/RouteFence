@@ -28,6 +28,35 @@ final class RouteController: @unchecked Sendable {
         return !installedIPv6CIDRs.isEmpty
     }
 
+    var installedInterfaceName: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentInterfaceName
+    }
+
+    /// 检查指定网络接口当前是否处于 UP & RUNNING 状态
+    func isInterfaceUpAndRunning(_ interfaceName: String) -> Bool {
+        guard !interfaceName.isEmpty else { return false }
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+            return false
+        }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            guard let cName = current.pointee.ifa_name else { continue }
+            if String(cString: cName) == interfaceName {
+                let flags = Int32(current.pointee.ifa_flags)
+                if (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// 查找守护自用 `utun` 网卡（绑定 `198.20.0.1` 或 `fdfe:dcba:9877::1`）
     func findGuardianTUNInterface() -> String? {
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
@@ -109,20 +138,116 @@ final class RouteController: @unchecked Sendable {
         return false
     }
 
+    /// 核对内核 IPv4 路由表中全部守护覆盖路由是否仍然完整指向目标 `utun` 接口
+    func areIPv4OverrideRoutesIntact(interfaceName: String) -> Bool {
+        guard isInterfaceUpAndRunning(interfaceName) else { return false }
+        let output = runCommandCapture(executable: "/usr/sbin/netstat", arguments: ["-rn", "-f", "inet"])
+        guard output.exitCode == 0 else { return false }
+        let expected = GuardianRouteTable.ipv4OverrideCIDRs.filter { isSafeOverrideCIDR($0, isIPv6: false) }
+        return Self.parseIPv4OverrideRoutesIntact(
+            netstatOutput: output.stdout,
+            interfaceName: interfaceName,
+            expectedCIDRs: expected
+        )
+    }
+
+    static func parseIPv4OverrideRoutesIntact(
+        netstatOutput: String,
+        interfaceName: String,
+        expectedCIDRs: [String]
+    ) -> Bool {
+        struct CanonicalCIDR: Hashable {
+            let network: UInt32
+            let prefix: Int
+        }
+
+        func parseCIDR(_ token: String, allowAbbreviated: Bool) -> CanonicalCIDR? {
+            let parts = token.split(separator: "/", maxSplits: 1)
+            let ipPart = String(parts[0])
+            let octets = ipPart.split(separator: ".").compactMap { UInt32($0) }
+            guard !octets.isEmpty, octets.count <= 4, octets.allSatisfy({ $0 <= 255 }) else {
+                return nil
+            }
+            if !allowAbbreviated && octets.count != 4 {
+                return nil
+            }
+
+            let prefix: Int
+            if parts.count == 2 {
+                guard let parsed = Int(parts[1]), (1...32).contains(parsed) else { return nil }
+                prefix = parsed
+            } else {
+                guard allowAbbreviated else { return nil }
+                switch octets.count {
+                case 1: prefix = 8
+                case 2: prefix = 16
+                case 3: prefix = 24
+                default: prefix = 32
+                }
+            }
+
+            let o0 = octets[0]
+            let o1 = octets.count > 1 ? octets[1] : 0
+            let o2 = octets.count > 2 ? octets[2] : 0
+            let o3 = octets.count > 3 ? octets[3] : 0
+            let rawIP = (o0 << 24) | (o1 << 16) | (o2 << 8) | o3
+            let mask: UInt32 = prefix == 32 ? 0xFFFF_FFFF : (~UInt32(0) << (32 - prefix))
+            return CanonicalCIDR(network: rawIP & mask, prefix: prefix)
+        }
+
+        let expectedSet = Set(expectedCIDRs.compactMap { parseCIDR($0, allowAbbreviated: false) })
+        guard !expectedSet.isEmpty, expectedSet.count == expectedCIDRs.count else {
+            return false
+        }
+
+        var activeOnInterface = Set<CanonicalCIDR>()
+        for rawLine in netstatOutput.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count >= 4 else { continue }
+
+            let destination = String(parts[0])
+            let flags = String(parts[2])
+            let netif = String(parts[3])
+            guard netif == interfaceName, flags.contains("U"), !flags.contains("H") else { continue }
+            if let parsed = parseCIDR(destination, allowAbbreviated: true) {
+                activeOnInterface.insert(parsed)
+            }
+        }
+
+        return expectedSet.isSubset(of: activeOnInterface)
+    }
+
     /// 安装严格 +1 bit 非冲突拆分覆盖路由指向守护 `utun` 接口：
     /// 绝不安装 `0.0.0.0/1`、绝不覆写 `default -> en0`、`127.0.0.0/8`、DHCP `0.0.0.0/8` 或组播路由。
-    func installOverrideRoutes(interfaceName: String) -> RouteInstallOutcome {
+    func installOverrideRoutes(interfaceName: String, preferChangeFirst: Bool = false) -> RouteInstallOutcome {
+        guard isInterfaceUpAndRunning(interfaceName) else {
+            return RouteInstallOutcome(
+                ipv4Installed: false,
+                ipv6Installed: false,
+                interfaceName: interfaceName,
+                failedCIDRs: ["interface-down:\(interfaceName)"]
+            )
+        }
+
+        let safeIPv4CIDRs = GuardianRouteTable.ipv4OverrideCIDRs.filter { isSafeOverrideCIDR($0, isIPv6: false) }
         var newlyInstalledV4: Set<String> = []
         var newlyInstalledV6: Set<String> = []
-        var failed: [String] = []
+        var failedV4: [String] = []
+        var failedV6: [String] = []
 
         // 1. 安装 IPv4 拆分覆盖路由
-        for cidr in GuardianRouteTable.ipv4OverrideCIDRs {
-            guard isSafeOverrideCIDR(cidr, isIPv6: false) else { continue }
-            if addOrReplaceRoute(cidr: cidr, interfaceName: interfaceName, isIPv6: false) {
+        for cidr in safeIPv4CIDRs {
+            if addOrReplaceRoute(
+                cidr: cidr,
+                interfaceName: interfaceName,
+                isIPv6: false,
+                preferChangeFirst: preferChangeFirst
+            ) {
                 newlyInstalledV4.insert(cidr)
             } else {
-                failed.append(cidr)
+                failedV4.append(cidr)
             }
         }
 
@@ -131,10 +256,15 @@ final class RouteController: @unchecked Sendable {
         if shouldInstallV6 {
             for cidr in GuardianRouteTable.ipv6OverrideCIDRs {
                 guard isSafeOverrideCIDR(cidr, isIPv6: true) else { continue }
-                if addOrReplaceRoute(cidr: cidr, interfaceName: interfaceName, isIPv6: true) {
+                if addOrReplaceRoute(
+                    cidr: cidr,
+                    interfaceName: interfaceName,
+                    isIPv6: true,
+                    preferChangeFirst: preferChangeFirst
+                ) {
                     newlyInstalledV6.insert(cidr)
                 } else {
-                    failed.append(cidr)
+                    failedV6.append(cidr)
                 }
             }
         } else {
@@ -142,17 +272,36 @@ final class RouteController: @unchecked Sendable {
             removeIPv6RoutesOnly()
         }
 
+        // 3. 返回前二次校验目标守护 utun 依然 UP & RUNNING（防止安装中途 mihomo 退出）
+        let interfaceStillUp = isInterfaceUpAndRunning(interfaceName)
+        if !interfaceStillUp {
+            failedV4.append("interface-down:\(interfaceName)")
+        }
+
+        let ipv4OK = interfaceStillUp
+            && !safeIPv4CIDRs.isEmpty
+            && newlyInstalledV4.count == safeIPv4CIDRs.count
+            && failedV4.isEmpty
+        let ipv6OK = interfaceStillUp
+            && shouldInstallV6
+            && !newlyInstalledV6.isEmpty
+            && failedV6.isEmpty
+
         lock.lock()
         installedIPv4CIDRs = newlyInstalledV4
         installedIPv6CIDRs = newlyInstalledV6
-        currentInterfaceName = interfaceName
+        currentInterfaceName = ipv4OK ? interfaceName : nil
         lock.unlock()
 
+        if !interfaceStillUp {
+            disengageAllRoutes()
+        }
+
         return RouteInstallOutcome(
-            ipv4Installed: !newlyInstalledV4.isEmpty && failed.isEmpty,
-            ipv6Installed: !newlyInstalledV6.isEmpty,
+            ipv4Installed: ipv4OK,
+            ipv6Installed: ipv6OK,
             interfaceName: interfaceName,
-            failedCIDRs: failed
+            failedCIDRs: failedV4 + failedV6
         )
     }
 
@@ -197,32 +346,71 @@ final class RouteController: @unchecked Sendable {
         if isIPv6 {
             return cidr.hasSuffix("/2")
         }
-        let forbidden: Set<String> = [
-            "0.0.0.0/0",
-            "0.0.0.0/1",
-            "0.0.0.0/8",
-            "127.0.0.0/8",
-            "224.0.0.0/4",
-            "default"
-        ]
-        return !forbidden.contains(cidr)
-    }
-
-    private func addOrReplaceRoute(cidr: String, interfaceName: String, isIPv6: Bool) -> Bool {
-        let baseArgs: [String] = isIPv6
-            ? ["-n", "add", "-inet6", "-net", cidr, "-interface", interfaceName]
-            : ["-n", "add", "-net", cidr, "-interface", interfaceName]
-
-        if runCommand(executable: "/sbin/route", arguments: baseArgs) == 0 {
-            return true
+        let parts = cidr.split(separator: "/", maxSplits: 1)
+        guard parts.count == 2, let prefix = Int(parts[1]), (1...32).contains(prefix) else {
+            return false
+        }
+        let octets = parts[0].split(separator: ".").compactMap { UInt32($0) }
+        guard octets.count == 4, octets.allSatisfy({ $0 <= 255 }) else {
+            return false
         }
 
-        // 若路由已存在（例如旧 utun 残留），删除后重新安装
+        let rawIP = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
+        let mask: UInt32 = prefix == 32 ? 0xFFFF_FFFF : (~UInt32(0) << (32 - prefix))
+        let start = rawIP & mask
+        let end = start | ~mask
+
+        func overlaps(_ aStart: UInt32, _ aEnd: UInt32, _ bStart: UInt32, _ bEnd: UInt32) -> Bool {
+            aStart <= bEnd && bStart <= aEnd
+        }
+
+        // 绝不重叠 0.0.0.0/8 (DHCP)、127.0.0.0/8 (Loopback)、224.0.0.0/3 (组播与保留段)
+        if overlaps(start, end, 0x0000_0000, 0x00FF_FFFF) { return false }
+        if overlaps(start, end, 0x7F00_0000, 0x7FFF_FFFF) { return false }
+        if overlaps(start, end, 0xE000_0000, 0xFFFF_FFFF) { return false }
+        return true
+    }
+
+    private func addOrReplaceRoute(
+        cidr: String,
+        interfaceName: String,
+        isIPv6: Bool,
+        preferChangeFirst: Bool = false
+    ) -> Bool {
+        let addArgs: [String] = isIPv6
+            ? ["-n", "add", "-inet6", "-net", cidr, "-interface", interfaceName]
+            : ["-n", "add", "-net", cidr, "-interface", interfaceName]
+        let changeArgs: [String] = isIPv6
+            ? ["-n", "change", "-inet6", "-net", cidr, "-interface", interfaceName]
+            : ["-n", "change", "-net", cidr, "-interface", interfaceName]
         let delArgs: [String] = isIPv6
             ? ["-n", "delete", "-inet6", "-net", cidr]
             : ["-n", "delete", "-net", cidr]
+
+        if preferChangeFirst {
+            // 优先原子 route change 切换至新接口（零空窗）
+            if runCommand(executable: "/sbin/route", arguments: changeArgs) == 0 {
+                return true
+            }
+            if runCommand(executable: "/sbin/route", arguments: addArgs) == 0 {
+                return true
+            }
+            _ = runCommand(executable: "/sbin/route", arguments: delArgs)
+            return runCommand(executable: "/sbin/route", arguments: addArgs) == 0
+        }
+
+        if runCommand(executable: "/sbin/route", arguments: addArgs) == 0 {
+            return true
+        }
+
+        // 处理 EEXIST（旧运行/中断切换残留路由）：优先原子 route change 覆盖，避免 delete+add 空窗
+        if runCommand(executable: "/sbin/route", arguments: changeArgs) == 0 {
+            return true
+        }
+
+        // 若内核拒绝原地修改（例如网关类型不兼容），删后重建
         _ = runCommand(executable: "/sbin/route", arguments: delArgs)
-        return runCommand(executable: "/sbin/route", arguments: baseArgs) == 0
+        return runCommand(executable: "/sbin/route", arguments: addArgs) == 0
     }
 
     private func runCommand(executable: String, arguments: [String]) -> Int32 {

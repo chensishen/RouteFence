@@ -17,7 +17,8 @@ public struct GuardianDecision: Equatable, Sendable {
 public enum GuardianDecisionEngine: Sendable {
     /// 基于配置与实时 TUN/VPN 信号计算目标守护状态：
     /// - `.paused`: `masterEnabled == false` 或无已启用围栏内应用
-    /// - `.yieldedToVPN`: `masterEnabled == true` 且存在已启用应用，且 VPN 健康（含实时 TUN 活跃）且规则集健康
+    /// - `.blocking`: `transitionBlocking == true`（切换屏障激活，强制保持围栏封闭）
+    /// - `.yieldedToVPN`: `masterEnabled == true` 且存在已启用应用，且未激活切换屏障，且 VPN 健康（含实时 TUN 活跃）且规则集健康
     /// - `.blocking`: 其余情况（VPN 关闭/未启动/内核失联/非 Rule 模式/规则异常）
     public static func decideState(
         config: GuardianConfig,
@@ -29,6 +30,11 @@ public enum GuardianDecisionEngine: Sendable {
         }
         guard !sanitized.enabledApps.isEmpty else {
             return .paused
+        }
+
+        // Transition Barrier: 客户端/节点/配置切换期间强制保持阻断，即使 Clash utun 仍暂时存在
+        if sanitized.transitionBlocking {
+            return .blocking
         }
 
         let effectiveVPNHealthy: Bool
@@ -46,6 +52,7 @@ public enum GuardianDecisionEngine: Sendable {
 
     /// 判断本次状态/配置变更是否需要刷新系统 DNS 缓存（防止残留 Clash Fake-IP `198.18.x.x` 卡死，R3）：
     /// - 进入 `.blocking` 或离开 `.blocking`
+    /// - `transitionBlocking` 从 `true` 切换为 `false`（切换屏障解除，立即丢弃陈旧套接字/Fake-IP）
     /// - `masterEnabled` 从 `true` 切换为 `false`
     /// - 任意先前已启用的应用被停用或移除
     /// - `flushDNSNonce` 递增
@@ -70,7 +77,12 @@ public enum GuardianDecisionEngine: Sendable {
                 return true
             }
 
-            // 3. 任意已启用应用被关闭或移除
+            // 3. 切换屏障由开切关（transitionBlocking: true -> false）
+            if prevSanitized.transitionBlocking && !nextSanitized.transitionBlocking {
+                return true
+            }
+
+            // 4. 任意已启用应用被关闭或移除
             let prevEnabledIDs = Set(prevSanitized.enabledApps.map(\.id))
             let nextEnabledIDs = Set(nextSanitized.enabledApps.map(\.id))
             if !prevEnabledIDs.isSubset(of: nextEnabledIDs) {
@@ -82,7 +94,7 @@ public enum GuardianDecisionEngine: Sendable {
                 return true
             }
 
-            // 4. 显式 DNS 刷新序号递增
+            // 5. 显式 DNS 刷新序号递增
             if nextSanitized.flushDNSNonce > prevSanitized.flushDNSNonce {
                 return true
             }
@@ -121,7 +133,9 @@ public enum GuardianDecisionEngine: Sendable {
         case .yieldedToVPN:
             reason = "VPN 与置顶规则健康，守护让权至 Clash"
         case .blocking:
-            if liveTUNActive == false {
+            if sanitized.transitionBlocking {
+                reason = "切换屏障已激活，守护强制阻断防泄漏"
+            } else if liveTUNActive == false {
                 reason = "检测到系统 Clash TUN 已离线，立即接管阻断"
             } else if !sanitized.vpnHealthy {
                 reason = "VPN 未运行或异常，守护接管阻断"

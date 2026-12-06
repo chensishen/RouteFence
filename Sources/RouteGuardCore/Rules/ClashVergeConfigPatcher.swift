@@ -78,12 +78,12 @@ public struct ClashVergeConfigPatcher: Sendable {
 
     // MARK: - Pure Patching Transformations (Idempotent)
 
-    /// 1. 幂等修补 `profiles/Merge.yaml`（0 空格根缩进、inline 规则集、非空 proxy-server-nameserver）
+    /// 1. 幂等修补 `profiles/Merge.yaml`（0 空格根缩进、inline 规则集、非空 proxy-server-nameserver，并清理残留冲突规则）
     public func patchMergeYAML(
         _ originalYAML: String,
         ruleSets: GeneratedRuleSets
     ) -> String {
-        var yaml = originalYAML
+        var yaml = stripRouteGuardRulesFromMergeYAML(originalYAML)
         yaml = YAMLConfigEditor.setTopLevelScalar(in: yaml, key: "mode", value: "rule")
         yaml = YAMLConfigEditor.setTopLevelScalar(in: yaml, key: "ipv6", value: "false")
         yaml = YAMLConfigEditor.setTopLevelScalar(in: yaml, key: "find-process-mode", value: "always")
@@ -157,9 +157,10 @@ public struct ClashVergeConfigPatcher: Sendable {
             throw ConfigPatchError.missingOutboundName
         }
 
+        let hasProxySchema = Self.yamlDeclaresProxySchema(originalYAML)
         let definedOutbounds = YAMLConfigEditor.extractDefinedOutboundNames(from: originalYAML)
         let isBuiltIn = ClashProxyInfo.builtInNonProxyNames.contains(outbound.uppercased())
-        let effectiveOutbound = (definedOutbounds.isEmpty || isBuiltIn || definedOutbounds.contains(outbound))
+        let effectiveOutbound = (!hasProxySchema || isBuiltIn || definedOutbounds.contains(outbound))
             ? outbound
             : "REJECT"
 
@@ -412,7 +413,9 @@ public struct ClashVergeConfigPatcher: Sendable {
               (parts[1] === rgBlockProvider || parts[1] === rgManagedProvider);
           };
 
-          const existingRules = Array.isArray(config.rules) ? config.rules.filter((r) => !isRGRule(r)) : [];
+          const existingRules = Array.isArray(config.rules)
+            ? config.rules.filter((r) => typeof r === "string" && r.trim().length > 0 && !isRGRule(r))
+            : [];
           const leading = [];
           const rest = [];
           let inPrefix = true;
@@ -425,26 +428,42 @@ public struct ClashVergeConfigPatcher: Sendable {
             }
           }
 
-          const hasDefinedProxies =
-            (Array.isArray(config.proxies) && config.proxies.length > 0) ||
-            (Array.isArray(config["proxy-groups"]) && config["proxy-groups"].length > 0);
+          const hasProxiesField = Object.prototype.hasOwnProperty.call(config, "proxies");
+          const hasProxyGroupsField = Object.prototype.hasOwnProperty.call(config, "proxy-groups");
+          const hasProxyProvidersField = Object.prototype.hasOwnProperty.call(config, "proxy-providers");
+          const hasRuntimeProfileFields =
+            Object.prototype.hasOwnProperty.call(config, "mixed-port") ||
+            Object.prototype.hasOwnProperty.call(config, "port") ||
+            Object.prototype.hasOwnProperty.call(config, "external-controller") ||
+            Object.prototype.hasOwnProperty.call(config, "external-controller-unix") ||
+            Object.prototype.hasOwnProperty.call(config, "tun");
+
+          const proxyList = Array.isArray(config.proxies) ? config.proxies : [];
+          const groupList = Array.isArray(config["proxy-groups"]) ? config["proxy-groups"] : [];
+          const hasProxySchema =
+            hasProxiesField || hasProxyGroupsField || hasProxyProvidersField || hasRuntimeProfileFields;
 
           const hasNamedOutbound = (name) => {
-            const upper = String(name).toUpperCase();
+            if (typeof name !== "string" || name.length === 0) {
+              return false;
+            }
+            const upper = name.toUpperCase();
             if (["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"].includes(upper)) {
               return true;
             }
-            if (Array.isArray(config.proxies) && config.proxies.some((p) => p && p.name === name)) {
+            if (proxyList.some((p) => p && typeof p === "object" && p.name === name)) {
               return true;
             }
-            if (Array.isArray(config["proxy-groups"]) && config["proxy-groups"].some((g) => g && g.name === name)) {
+            if (groupList.some((g) => g && typeof g === "object" && g.name === name)) {
               return true;
             }
             return false;
           };
 
-          // 若当前订阅/配置不含目标节点，fail-closed 回退为 REJECT：既防止泄漏，也避免 Clash Verge 切订阅时校验报 proxy not found
-          const effectiveOutbound = (!hasDefinedProxies || hasNamedOutbound(rgOutbound)) ? rgOutbound : "REJECT";
+          // 若配置声明了 proxies / proxy-groups / proxy-providers（含 null、空数组或纯 provider 配置）
+          // 或为完整 Verge 运行配置，且目标节点不在 proxies / proxy-groups 中，则 fail-closed 回退为 REJECT：
+          // 既遵守 F1/F4 防泄漏红线，也避免 Clash Verge 2.5.x 切换订阅校验 clash-verge-check.yaml 时报 proxy not found
+          const effectiveOutbound = (!hasProxySchema || hasNamedOutbound(rgOutbound)) ? rgOutbound : "REJECT";
 
           config.rules = [
             ...leading,
@@ -457,6 +476,69 @@ public struct ClashVergeConfigPatcher: Sendable {
         }
         \(Self.scriptEndMarker)
         """
+    }
+
+    // MARK: - Merge & Runtime YAML Hardening Helpers
+
+    /// 清理 Merge.yaml 中可能残留的 RouteGuard 置顶规则（`prepend-rules` / `append-rules` / `rules`），
+    /// 避免在 Clash Verge 合并其他订阅时注入不存在的出站名或与 Script.js 冲突；清理后若节为空则移除该空节。
+    private func stripRouteGuardRulesFromMergeYAML(_ yaml: String) -> String {
+        var lines = YAMLConfigEditor.splitLines(yaml)
+        let ruleSectionKeys = ["prepend-rules", "append-rules", "rules"]
+
+        for key in ruleSectionKeys {
+            guard let range = YAMLConfigEditor.findTopLevelSectionRange(key: key, in: lines) else {
+                continue
+            }
+            let body = Array(lines[(range.lowerBound + 1)..<range.upperBound])
+            var keptBody: [String] = []
+            var removedAny = false
+            var remainingRuleItems = 0
+
+            for line in body {
+                if YAMLConfigEditor.isSequenceItemLine(line),
+                   isRouteGuardMergeRuleLine(line) {
+                    removedAny = true
+                    continue
+                }
+                if YAMLConfigEditor.isSequenceItemLine(line) {
+                    remainingRuleItems += 1
+                }
+                keptBody.append(line)
+            }
+
+            guard removedAny else { continue }
+            if remainingRuleItems == 0 {
+                lines.removeSubrange(range)
+            } else {
+                lines.replaceSubrange(range, with: [lines[range.lowerBound]] + keptBody)
+            }
+        }
+
+        return YAMLConfigEditor.joinLines(lines)
+    }
+
+    private func isRouteGuardMergeRuleLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("-") else { return false }
+        let afterDash = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+        let unquoted = YAMLConfigEditor.unquote(afterDash)
+        let parts = unquoted.split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard parts.count >= 3 else { return false }
+        let typeUpper = parts[0].uppercased()
+        guard typeUpper == "RULE-SET" || typeUpper == "RULESET" else { return false }
+        return parts[1] == managedProviderName || parts[1] == blockProviderName
+    }
+
+    private static func yamlDeclaresProxySchema(_ yaml: String) -> Bool {
+        let lines = YAMLConfigEditor.splitLines(yaml)
+        for key in ["proxies", "proxy-groups", "proxy-providers"] {
+            if YAMLConfigEditor.findTopLevelSectionRange(key: key, in: lines) != nil {
+                return true
+            }
+        }
+        return false
     }
 
     private static func jsonLiteral<T: Encodable>(_ value: T) -> String {

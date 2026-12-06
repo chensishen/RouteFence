@@ -148,6 +148,29 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var blockAllManaged: Bool
     public var launchAtLogin: Bool
     public var onboardingCompleted: Bool
+    /// v1.5：是否智能跟随 Clash 当前活跃的独立代理叶子节点（默认开启；绝不跟随 DIRECT/REJECT）
+    public var autoFollowActiveNode: Bool
+    /// v1.5：按客户端模式（AccessMode.rawValue）记忆上次合规代理叶子出站名
+    public var outboundByClient: [String: String]
+
+    enum CodingKeys: String, CodingKey {
+        case accessMode
+        case clashAPIURL
+        case ruleProviderName
+        case ruleProviderPath
+        case blockRuleProviderName
+        case blockRuleProviderPath
+        case wgOutboundName
+        case expectedEgressIP
+        case onCoreDown
+        case allowLAN
+        case masterEnabled
+        case blockAllManaged
+        case launchAtLogin
+        case onboardingCompleted
+        case autoFollowActiveNode
+        case outboundByClient
+    }
 
     public init(
         accessMode: AccessMode = .flClashController,
@@ -163,7 +186,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         masterEnabled: Bool = true,
         blockAllManaged: Bool = false,
         launchAtLogin: Bool = false,
-        onboardingCompleted: Bool = false
+        onboardingCompleted: Bool = false,
+        autoFollowActiveNode: Bool = true,
+        outboundByClient: [String: String] = [:]
     ) {
         self.accessMode = accessMode
         self.clashAPIURL = clashAPIURL
@@ -179,6 +204,48 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.blockAllManaged = blockAllManaged
         self.launchAtLogin = launchAtLogin
         self.onboardingCompleted = onboardingCompleted
+        self.autoFollowActiveNode = autoFollowActiveNode
+        self.outboundByClient = outboundByClient
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.accessMode = try container.decodeIfPresent(AccessMode.self, forKey: .accessMode) ?? .flClashController
+        self.clashAPIURL = try container.decodeIfPresent(String.self, forKey: .clashAPIURL) ?? "http://127.0.0.1:9090"
+        self.ruleProviderName = try container.decodeIfPresent(String.self, forKey: .ruleProviderName) ?? "managed-apps"
+        self.ruleProviderPath = try container.decodeIfPresent(String.self, forKey: .ruleProviderPath) ?? ""
+        self.blockRuleProviderName = try container.decodeIfPresent(String.self, forKey: .blockRuleProviderName) ?? "managed-apps-block"
+        self.blockRuleProviderPath = try container.decodeIfPresent(String.self, forKey: .blockRuleProviderPath) ?? ""
+        self.wgOutboundName = try container.decodeIfPresent(String.self, forKey: .wgOutboundName) ?? ""
+        self.expectedEgressIP = try container.decodeIfPresent(String.self, forKey: .expectedEgressIP) ?? ""
+        self.onCoreDown = try container.decodeIfPresent(CoreDownAction.self, forKey: .onCoreDown) ?? .blockNetwork
+        self.allowLAN = try container.decodeIfPresent(Bool.self, forKey: .allowLAN) ?? false
+        self.masterEnabled = try container.decodeIfPresent(Bool.self, forKey: .masterEnabled) ?? true
+        self.blockAllManaged = try container.decodeIfPresent(Bool.self, forKey: .blockAllManaged) ?? false
+        self.launchAtLogin = try container.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        self.onboardingCompleted = try container.decodeIfPresent(Bool.self, forKey: .onboardingCompleted) ?? false
+        self.autoFollowActiveNode = try container.decodeIfPresent(Bool.self, forKey: .autoFollowActiveNode) ?? true
+        self.outboundByClient = try container.decodeIfPresent([String: String].self, forKey: .outboundByClient) ?? [:]
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(accessMode, forKey: .accessMode)
+        try container.encode(clashAPIURL, forKey: .clashAPIURL)
+        try container.encode(ruleProviderName, forKey: .ruleProviderName)
+        try container.encode(ruleProviderPath, forKey: .ruleProviderPath)
+        try container.encode(blockRuleProviderName, forKey: .blockRuleProviderName)
+        try container.encode(blockRuleProviderPath, forKey: .blockRuleProviderPath)
+        try container.encode(wgOutboundName, forKey: .wgOutboundName)
+        try container.encode(expectedEgressIP, forKey: .expectedEgressIP)
+        try container.encode(onCoreDown, forKey: .onCoreDown)
+        try container.encode(allowLAN, forKey: .allowLAN)
+        try container.encode(masterEnabled, forKey: .masterEnabled)
+        try container.encode(blockAllManaged, forKey: .blockAllManaged)
+        try container.encode(launchAtLogin, forKey: .launchAtLogin)
+        try container.encode(onboardingCompleted, forKey: .onboardingCompleted)
+        try container.encode(autoFollowActiveNode, forKey: .autoFollowActiveNode)
+        try container.encode(outboundByClient, forKey: .outboundByClient)
     }
 
     /// 专属线路开关（lineEnabled = !blockAllManaged）

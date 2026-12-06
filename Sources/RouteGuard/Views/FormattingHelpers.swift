@@ -60,6 +60,16 @@ public enum RouteFenceFormatters {
     }
 }
 
+public extension AccessMode {
+    var shortDisplayName: String {
+        switch self {
+        case .flClashController: return "FlClash"
+        case .vergeController: return "Clash Verge Rev"
+        case .standaloneCore: return "独立 Mihomo"
+        }
+    }
+}
+
 public extension StatusLightColor {
     var swiftUIColor: Color {
         switch self {

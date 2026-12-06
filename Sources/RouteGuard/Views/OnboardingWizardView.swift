@@ -213,7 +213,10 @@ public struct OnboardingWizardView: View {
                 },
                 onSelectValid: { validName in
                     Task {
-                        await coordinator.updateSettings { $0.wgOutboundName = validName }
+                        await coordinator.updateSettings {
+                            $0.wgOutboundName = validName
+                            $0.outboundByClient[$0.accessMode.rawValue] = validName
+                        }
                     }
                 }
             )
@@ -402,6 +405,9 @@ public struct OnboardingWizardView: View {
                 await coordinator.updateSettings {
                     $0.wgOutboundName = trimmedOutbound
                     $0.expectedEgressIP = trimmedIP
+                    if !trimmedOutbound.isEmpty {
+                        $0.outboundByClient[$0.accessMode.rawValue] = trimmedOutbound
+                    }
                 }
             }
         }

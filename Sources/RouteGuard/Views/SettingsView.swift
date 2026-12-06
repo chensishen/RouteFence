@@ -216,6 +216,60 @@ public struct SettingsView: View {
     private var wireGuardOutboundSection: some View {
         settingsCard(title: "专属代理线路与出口验证", subtitle: "支持 WireGuard / VLESS / VMess / Shadowsocks / Trojan / Hysteria2 等任意独立代理叶子节点；策略组与 DIRECT / REJECT 等内建节点一律标红禁用") {
             VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "network")
+                            .font(.system(size: 10.5))
+                        Text("当前客户端：\(coordinator.settings.accessMode.shortDisplayName)")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+
+                    if coordinator.isTransitionBlocking {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("切换保护屏障已激活（防本地泄漏）")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.purple.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.purple)
+                    } else if coordinator.isSmartNodeUnsafeSelection {
+                        HStack(spacing: 5) {
+                            Image(systemName: "lock.shield.fill")
+                                .font(.system(size: 10.5))
+                            Text("Clash 切至非代理节点 · 已自动封闭")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.purple.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.purple)
+                    }
+                }
+
+                Toggle(isOn: Binding(
+                    get: { coordinator.settings.autoFollowActiveNode },
+                    set: { newValue in
+                        Task { await coordinator.setAutoFollowActiveNode(newValue) }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("智能识别并跟随 Clash 当前代理节点")
+                            .font(.system(size: 12.5, weight: .medium))
+                        Text("开启后，在 FlClash / Clash Verge 切换节点、切换订阅或切换客户端时自动识别并同步专属线路；若切至 DIRECT / REJECT，围栏将自动封闭绝不直连。关闭则严格锁定下方指定节点。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Divider()
+
                 WireGuardOutboundPickerSection(
                     outboundName: $wgOutboundInput,
                     proxies: coordinator.availableProxies,
@@ -226,7 +280,10 @@ public struct SettingsView: View {
                     },
                     onSelectValid: { validName in
                         Task {
-                            await coordinator.updateSettings({ $0.wgOutboundName = validName }, resyncClash: false)
+                            await coordinator.updateSettings({
+                                $0.wgOutboundName = validName
+                                $0.outboundByClient[$0.accessMode.rawValue] = validName
+                            }, resyncClash: false)
                             coordinator.showNotice("已选择专属代理线路：\(validName)")
                         }
                     }
@@ -241,7 +298,10 @@ public struct SettingsView: View {
                             return
                         }
                         Task {
-                            await coordinator.updateSettings({ $0.wgOutboundName = trimmed }, resyncClash: false)
+                            await coordinator.updateSettings({
+                                $0.wgOutboundName = trimmed
+                                $0.outboundByClient[$0.accessMode.rawValue] = trimmed
+                            }, resyncClash: false)
                             coordinator.showNotice("已保存专属线路名称：\(trimmed)")
                         }
                     }
@@ -255,7 +315,10 @@ public struct SettingsView: View {
                             return
                         }
                         Task {
-                            await coordinator.updateSettings({ $0.wgOutboundName = trimmed }, resyncClash: false)
+                            await coordinator.updateSettings({
+                                $0.wgOutboundName = trimmed
+                                $0.outboundByClient[$0.accessMode.rawValue] = trimmed
+                            }, resyncClash: false)
                             _ = await coordinator.applyOneClickRepair()
                         }
                     }

@@ -32,13 +32,14 @@ public struct MenuBarView: View {
 
     private var statusHeader: some View {
         let eval = coordinator.protectionEvaluation
+        let activeColor = coordinator.isTransitionBlocking ? Color.purple : eval.statusLight.swiftUIColor
         return HStack(spacing: 10) {
             ZStack {
                 Circle()
-                    .fill(eval.statusLight.swiftUIColor.opacity(0.2))
+                    .fill(activeColor.opacity(0.2))
                     .frame(width: 26, height: 26)
                 Circle()
-                    .fill(eval.statusLight.swiftUIColor)
+                    .fill(activeColor)
                     .frame(width: 11, height: 11)
             }
 
@@ -55,11 +56,17 @@ public struct MenuBarView: View {
                         .foregroundStyle(vpnTagColor)
                 }
 
-                Text(coordinator.menuBarSummaryHeadline)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(eval.statusLight.swiftUIColor)
+                if coordinator.isTransitionBlocking {
+                    Text("正在安全切换线路（围栏封闭保护中）...")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.purple)
+                } else {
+                    Text(coordinator.menuBarSummaryHeadline)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(eval.statusLight.swiftUIColor)
+                }
 
-                if !eval.detail.isEmpty {
+                if !coordinator.isTransitionBlocking && !eval.detail.isEmpty {
                     Text(eval.detail)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
@@ -72,6 +79,9 @@ public struct MenuBarView: View {
     }
 
     private var vpnTagText: String {
+        if coordinator.isTransitionBlocking {
+            return "切换保护中"
+        }
         if coordinator.health.coreReachable && coordinator.health.tunInterfaceActive {
             return coordinator.health.rulesValid && coordinator.health.isRuleMode ? "VPN 在线" : "VPN 开·规则异常"
         }
@@ -82,6 +92,9 @@ public struct MenuBarView: View {
     }
 
     private var vpnTagColor: Color {
+        if coordinator.isTransitionBlocking {
+            return .purple
+        }
         if coordinator.health.coreReachable && coordinator.health.tunInterfaceActive {
             return (coordinator.health.rulesValid && coordinator.health.isRuleMode) ? .green : .orange
         }
@@ -91,16 +104,18 @@ public struct MenuBarView: View {
     // MARK: - Core Switches
 
     private var coreTogglesSection: some View {
+        let clientName = coordinator.settings.accessMode.shortDisplayName
         let outboundLabel = coordinator.settings.wgOutboundName.isEmpty
             ? "未指定出站"
             : coordinator.settings.wgOutboundName
+        let followModeTag = coordinator.settings.autoFollowActiveNode ? "智能跟随" : "严格锁定"
 
         return VStack(spacing: 8) {
             HStack {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("围栏总开关")
                         .font(.system(size: 12.5, weight: .medium))
-                    Text(coordinator.settings.masterEnabled ? "围栏防护已启用" : "已暂停围栏，所有应用恢复默认网络")
+                    Text(coordinator.settings.masterEnabled ? "围栏防护已启用 · \(clientName)（\(followModeTag)）" : "已暂停围栏，所有应用恢复默认网络")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                 }
@@ -118,12 +133,18 @@ public struct MenuBarView: View {
 
             HStack {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("专属线路（\(outboundLabel)）")
+                    Text("专属线路（\(clientName) · \(outboundLabel)）")
                         .font(.system(size: 12.5, weight: .medium))
                         .lineLimit(1)
-                    Text(coordinator.settings.lineEnabled ? "围栏内应用仅经专属 WireGuard 通行" : "线路已关闭，围栏内应用已封闭断网")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(coordinator.settings.lineEnabled ? Color.secondary : Color.purple)
+                    if coordinator.isTransitionBlocking {
+                        Text("正在安全切换线路（围栏封闭保护中）...")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.purple)
+                    } else {
+                        Text(coordinator.settings.lineEnabled ? "围栏内应用仅经专属代理线路通行" : "线路已关闭，围栏内应用已封闭断网")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(coordinator.settings.lineEnabled ? Color.secondary : Color.purple)
+                    }
                 }
                 Spacer()
                 Toggle("", isOn: Binding(

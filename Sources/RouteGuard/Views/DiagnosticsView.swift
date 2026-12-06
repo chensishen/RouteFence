@@ -145,9 +145,33 @@ public struct DiagnosticsView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("围栏链路健康巡检")
                     .font(.system(size: 13.5, weight: .semibold))
+
+                Text("客户端：\(coordinator.settings.accessMode.shortDisplayName)")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+
+                Text(coordinator.settings.autoFollowActiveNode ? "节点策略：智能跟随" : "节点策略：严格锁定")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                    .foregroundStyle(.secondary)
+
+                if coordinator.isTransitionBlocking {
+                    Text("切换屏障：封闭保护中")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.purple.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.purple)
+                }
+
                 Spacer()
                 Text("上次探测：\(RouteFenceFormatters.shortDateTime(h.checkedAt))")
                     .font(.caption)
@@ -156,7 +180,7 @@ public struct DiagnosticsView: View {
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                 checklistItem(
-                    title: "Clash 内核可达",
+                    title: "Clash 内核可达（\(coordinator.settings.accessMode.shortDisplayName)）",
                     ok: h.coreReachable,
                     detail: h.coreReachable ? "控制口正常响应（\(coordinator.settings.clashAPIURL)）" : "连续失败 \(coordinator.liveVPN.consecutiveCoreFailures) 次"
                 )
@@ -176,9 +200,12 @@ public struct DiagnosticsView: View {
                     detail: h.rulesValid ? "managed-apps-block 严格位于 managed-apps 之前且置顶有效" : (h.ruleValidationIssues.first ?? "置顶规则缺失或顺序异常")
                 )
                 checklistItem(
-                    title: "WireGuard 叶子出站合规",
-                    ok: h.outboundSafety.isValid,
-                    detail: delaySummary
+                    title: "独立代理叶子出站合规",
+                    ok: h.outboundSafety.isValid && !coordinator.isSmartNodeUnsafeSelection,
+                    detail: coordinator.isSmartNodeUnsafeSelection
+                        ? (coordinator.smartNodeUnsafeReason ?? "Clash 当前切至内建非代理节点，已自动封闭")
+                        : delaySummary,
+                    accentOverride: coordinator.isSmartNodeUnsafeSelection ? .purple : nil
                 )
                 checklistItem(
                     title: "IPv6 关闭（防直连泄漏）",
@@ -276,7 +303,7 @@ public struct DiagnosticsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("尚未运行出口 IP 探针")
                             .font(.system(size: 13, weight: .medium))
-                        Text("EgressProbe 路径常驻 managed-apps 规则集，点击右上角「运行出口 IP 探针」即可验证当前专属 WireGuard 线路的真实公网出口 IP。")
+                        Text("EgressProbe 路径常驻 managed-apps 规则集，点击右上角「运行出口 IP 探针」即可验证当前专属代理线路的真实公网出口 IP。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }

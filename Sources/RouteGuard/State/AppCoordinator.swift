@@ -105,6 +105,9 @@ public final class AppCoordinator: ObservableObject {
     @Published public var isPatchingConfig: Bool = false
     @Published public var isAuthorizingGuardian: Bool = false
     @Published public var isRefreshingProxies: Bool = false
+    @Published public var isTransitionBlocking: Bool = false
+    @Published public var isSmartNodeUnsafeSelection: Bool = false
+    @Published public var smartNodeUnsafeReason: String?
     @Published public var bannerNotice: String?
     @Published public var lastErrorMessage: String?
 
@@ -118,8 +121,12 @@ public final class AppCoordinator: ObservableObject {
     private var discoveredSecret: String = ""
     private var cachedManualSecret: String?
     private var flushDNSNonce: Int = 0
+    private var transitionBlockingCount: Int = 0
     private var lastSyncedGuardianVPNHealthy: Bool?
     private var lastSyncedGuardianRulesValid: Bool?
+    private var lastSyncedGuardianOutboundValid: Bool?
+    private var lastSyncedGuardianLineDownBlocked: Bool?
+    private var lastSyncedGuardianTransitionBlocking: Bool?
     private var lastTodaySummaryRefreshAt: Date = .distantPast
     private var lastHealthPublishAt: Date = .distantPast
     private var lastSecretRefreshAttemptAt: Date = .distantPast
@@ -127,6 +134,8 @@ public final class AppCoordinator: ObservableObject {
     private var noticeDismissTask: Task<Void, Never>?
     private var notificationAuthRequested: Bool = false
     private var isAutoHealing: Bool = false
+    private var isSwitchingClient: Bool = false
+    private var isSwitchingOutbound: Bool = false
 
     // MARK: - Initialization
 
@@ -396,25 +405,47 @@ public final class AppCoordinator: ObservableObject {
         }
 
         let modeChanged = settings.accessMode != result.accessMode
-        lastDiscovery = result
-        settings.accessMode = result.accessMode
-        settings.clashAPIURL = result.apiURL
-        discoveredSecret = result.secret
-        syncRuleProviderPaths(for: result.accessMode)
+        await withTransitionBarrier {
+            if modeChanged {
+                recordValidOutboundIfSafe(settings.wgOutboundName, for: settings.accessMode)
+            }
+            lastDiscovery = result
+            settings.accessMode = result.accessMode
+            settings.clashAPIURL = result.apiURL
+            discoveredSecret = result.secret
+            syncRuleProviderPaths(for: result.accessMode)
 
-        if modeChanged {
-            proxiesMap = [:]
-            availableProxies = []
+            if modeChanged {
+                proxiesMap = [:]
+                availableProxies = []
+                isSmartNodeUnsafeSelection = false
+                smartNodeUnsafeReason = nil
+                if let remembered = rememberedOutbound(for: result.accessMode) {
+                    settings.wgOutboundName = remembered
+                }
+            }
+
+            await persistSettings()
+            rebuildClashClient()
+            await watchdog.updateSettings(settings)
+            await watchdog.updateClient(clashClient)
+            await restartTrafficCollector()
+            await refreshProxies(silent: false, allowCrossClientFallback: false)
+
+            if modeChanged, !proxiesMap.isEmpty {
+                let resolution = SmartOutboundResolver.resolve(
+                    currentOutbound: settings.wgOutboundName,
+                    rememberedOutbound: rememberedOutbound(for: result.accessMode),
+                    proxies: proxiesMap,
+                    autoFollowActiveNode: settings.autoFollowActiveNode
+                )
+                await applyResolvedOutboundAfterClientSwitch(
+                    resolution,
+                    targetMode: result.accessMode,
+                    showAutoSwitchNotice: false
+                )
+            }
         }
-
-        await persistSettings()
-        rebuildClashClient()
-        await watchdog.updateSettings(settings)
-        await watchdog.updateClient(clashClient)
-        await restartTrafficCollector()
-        _ = await watchdog.pollOnce(forceDelayProbe: false)
-        await refreshProxies(silent: false, allowCrossClientFallback: false)
-        await syncGuardianNow(forceFlushDNS: false)
 
         let modeDesc: String
         if result.isServiceMode {
@@ -802,42 +833,137 @@ public final class AppCoordinator: ObservableObject {
     public func updateSettings(_ mutate: (inout AppSettings) -> Void, resyncClash: Bool = false) async {
         let previousURL = settings.clashAPIURL
         let previousMode = settings.accessMode
+        let previousOutbound = settings.wgOutboundName
+        let previousAutoFollow = settings.autoFollowActiveNode
         mutate(&settings)
 
-        await persistSettings()
-        await watchdog.updateSettings(settings)
+        let modeChanged = previousMode != settings.accessMode
+        let urlChanged = previousURL != settings.clashAPIURL
+        let outboundChanged = previousOutbound != settings.wgOutboundName
+        let needsTransitionBarrier = modeChanged || urlChanged || outboundChanged || resyncClash
 
-        if previousURL != settings.clashAPIURL || previousMode != settings.accessMode {
-            if previousMode != settings.accessMode {
-                // 切换客户端时立即清空旧客户端的代理节点缓存，并同步/清理规则集文件路径
-                proxiesMap = [:]
-                availableProxies = []
-                syncRuleProviderPaths(for: settings.accessMode)
-
-                if let discovered = discovery.discover(preferredMode: settings.accessMode) {
-                    lastDiscovery = discovered
-                    discoveredSecret = discovered.secret
-                    if previousURL == settings.clashAPIURL {
-                        settings.clashAPIURL = discovered.apiURL
-                    }
-                } else {
-                    discoveredSecret = discovery.readSecret(for: settings.accessMode)
+        if outboundChanged {
+            let trimmedOutbound = settings.wgOutboundName.trimmingCharacters(in: .whitespacesAndNewlines)
+            settings.wgOutboundName = trimmedOutbound
+            if !trimmedOutbound.isEmpty {
+                let isSafeToRemember = proxiesMap.isEmpty
+                    ? !ClashProxyInfo.builtInNonProxyNames.contains(trimmedOutbound.uppercased())
+                    : ClashRuleValidator.validateOutboundSafety(outboundName: trimmedOutbound, proxies: proxiesMap).isValid
+                if isSafeToRemember {
+                    settings.outboundByClient[settings.accessMode.rawValue] = trimmedOutbound
+                    isSmartNodeUnsafeSelection = false
+                    smartNodeUnsafeReason = nil
                 }
+            }
+        }
+
+        if needsTransitionBarrier {
+            await withTransitionBarrier {
+                if modeChanged {
+                    recordValidOutboundIfSafe(previousOutbound, for: previousMode)
+                    // 切换客户端时立即清空旧客户端的代理节点缓存，并同步/清理规则集文件路径
+                    proxiesMap = [:]
+                    availableProxies = []
+                    isSmartNodeUnsafeSelection = false
+                    smartNodeUnsafeReason = nil
+                    syncRuleProviderPaths(for: settings.accessMode)
+
+                    if let remembered = rememberedOutbound(for: settings.accessMode) {
+                        settings.wgOutboundName = remembered
+                    }
+
+                    if let discovered = discovery.discover(preferredMode: settings.accessMode) {
+                        lastDiscovery = discovered
+                        discoveredSecret = discovered.secret
+                        if previousURL == settings.clashAPIURL {
+                            settings.clashAPIURL = discovered.apiURL
+                        }
+                    } else {
+                        discoveredSecret = discovery.readSecret(for: settings.accessMode)
+                    }
+                }
+
                 await persistSettings()
                 await watchdog.updateSettings(settings)
+
+                if modeChanged || urlChanged {
+                    rebuildClashClient()
+                    await watchdog.updateClient(clashClient)
+                    await restartTrafficCollector()
+                    await refreshProxies(silent: false, allowCrossClientFallback: false)
+
+                    if modeChanged, !proxiesMap.isEmpty {
+                        let resolution = SmartOutboundResolver.resolve(
+                            currentOutbound: settings.wgOutboundName,
+                            rememberedOutbound: rememberedOutbound(for: settings.accessMode),
+                            proxies: proxiesMap,
+                            autoFollowActiveNode: settings.autoFollowActiveNode
+                        )
+                        await applyResolvedOutboundAfterClientSwitch(
+                            resolution,
+                            targetMode: settings.accessMode,
+                            showAutoSwitchNotice: false
+                        )
+                    }
+                } else if outboundChanged && !resyncClash && settings.hasConfiguredOutbound && health.coreReachable {
+                    await syncRulesToClash(suppressOfflineError: true)
+                    await closeConnectionsForApps(apps.filter(\.enabled))
+                }
+
+                if resyncClash {
+                    await syncRulesToClash(suppressOfflineError: true)
+                    await closeConnectionsForApps(apps.filter(\.enabled))
+                }
             }
-            rebuildClashClient()
-            await watchdog.updateClient(clashClient)
-            await restartTrafficCollector()
-            await refreshProxies(silent: false, allowCrossClientFallback: false)
+        } else {
+            await persistSettings()
+            await watchdog.updateSettings(settings)
+            await syncGuardianNow(forceFlushDNS: false)
+            _ = await watchdog.pollOnce(forceDelayProbe: false)
+            recomputeProtectionEvaluation()
         }
 
-        if resyncClash {
-            await syncRulesToClash(suppressOfflineError: true)
+        if previousAutoFollow != settings.autoFollowActiveNode {
+            await handleAutoFollowSettingChanged(enabled: settings.autoFollowActiveNode)
         }
-        await syncGuardianNow(forceFlushDNS: false)
-        _ = await watchdog.pollOnce(forceDelayProbe: false)
-        recomputeProtectionEvaluation()
+    }
+
+    public func setAutoFollowActiveNode(_ enabled: Bool) async {
+        guard settings.autoFollowActiveNode != enabled else { return }
+        await updateSettings({ $0.autoFollowActiveNode = enabled }, resyncClash: false)
+    }
+
+    private func handleAutoFollowSettingChanged(enabled: Bool) async {
+        if enabled {
+            if !proxiesMap.isEmpty {
+                await handleLiveProxiesUpdated(proxiesMap)
+            }
+            if !isSmartNodeUnsafeSelection {
+                showNotice("已开启智能识别并跟随 Clash 当前代理节点")
+            }
+        } else {
+            if isSmartNodeUnsafeSelection {
+                let resolution = SmartOutboundResolver.resolve(
+                    currentOutbound: settings.wgOutboundName,
+                    rememberedOutbound: rememberedOutbound(for: settings.accessMode),
+                    proxies: proxiesMap,
+                    autoFollowActiveNode: false
+                )
+                switch resolution {
+                case .keepCurrent:
+                    isSmartNodeUnsafeSelection = false
+                    smartNodeUnsafeReason = nil
+                    await syncRulesToClash(suppressOfflineError: true)
+                    await syncGuardianNow(forceFlushDNS: true)
+                    recomputeProtectionEvaluation()
+                case .switchTo(let newName, _, _, _):
+                    await applySmartOutboundSwitch(newName: newName, detail: "已切换为严格锁定模式：\(newName)")
+                case .unsafeActiveSelection, .unavailable:
+                    break
+                }
+            }
+            showNotice("已关闭智能跟随，严格锁定当前指定的独立代理节点")
+        }
     }
 
     public func setLaunchAtLogin(_ enabled: Bool) async {
@@ -871,7 +997,7 @@ public final class AppCoordinator: ObservableObject {
         recomputeProtectionEvaluation()
     }
 
-    /// 一键修补 Clash 配置并热重载（全程抑制 Watchdog 测速与 TrafficCollector off_route 误报）
+    /// 一键修补 Clash 配置并热重载（全程抑制 Watchdog 测速与 TrafficCollector off_route 误报，并启用零泄漏切换屏障）
     @discardableResult
     public func applyOneClickRepair() async -> Bool {
         let outbound = settings.wgOutboundName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -898,74 +1024,80 @@ public final class AppCoordinator: ObservableObject {
             return false
         }
 
-        isPatchingConfig = true
-        await watchdog.beginConfigReload()
-        await trafficCollector?.beginReloadSuppression()
+        return await withTransitionBarrier {
+            isPatchingConfig = true
+            await watchdog.beginConfigReload()
+            await trafficCollector?.beginReloadSuppression()
 
-        let ruleSets = buildCurrentRuleSets()
+            let ruleSets = buildCurrentRuleSets()
 
-        do {
-            switch settings.accessMode {
-            case .flClashController:
-                let patcher = FlClashConfigPatcher(
-                    managedProviderName: settings.ruleProviderName,
-                    blockProviderName: settings.blockRuleProviderName
-                )
-                let activeProfile = discovery.discoverFlClash()?.activeProfilePath.map { URL(fileURLWithPath: $0) }
-                let result = try await patcher.applyAndReload(
-                    ruleSets: ruleSets,
-                    wgOutboundName: outbound,
-                    allowLAN: settings.allowLAN,
-                    activeProfileURL: activeProfile,
-                    client: client
-                )
-                settings.ruleProviderPath = result.managedRuleFileURL.path
-                settings.blockRuleProviderPath = result.blockRuleFileURL.path
-                await persistSettingsSilently()
-                showNotice("已完成 FlClash 围栏配置修补与规则热更新")
+            do {
+                switch settings.accessMode {
+                case .flClashController:
+                    let patcher = FlClashConfigPatcher(
+                        managedProviderName: settings.ruleProviderName,
+                        blockProviderName: settings.blockRuleProviderName
+                    )
+                    let activeProfile = discovery.discoverFlClash()?.activeProfilePath.map { URL(fileURLWithPath: $0) }
+                    let result = try await patcher.applyAndReload(
+                        ruleSets: ruleSets,
+                        wgOutboundName: outbound,
+                        allowLAN: settings.allowLAN,
+                        activeProfileURL: activeProfile,
+                        client: client
+                    )
+                    settings.ruleProviderPath = result.managedRuleFileURL.path
+                    settings.blockRuleProviderPath = result.blockRuleFileURL.path
+                    recordValidOutboundIfSafe(outbound, for: .flClashController)
+                    await persistSettingsSilently()
+                    lastErrorMessage = nil
+                    showNotice("已完成 FlClash 围栏配置修补与规则热更新")
 
-            case .vergeController:
-                let patcher = ClashVergeConfigPatcher(
-                    managedProviderName: settings.ruleProviderName,
-                    blockProviderName: settings.blockRuleProviderName
-                )
-                let result = try await patcher.applyAndReload(
-                    ruleSets: ruleSets,
-                    wgOutboundName: outbound,
-                    allowLAN: settings.allowLAN,
-                    client: client
-                )
-                if result.ruleValidation.isValid {
-                    showNotice("已完成 Clash Verge Rev 持久化修补与规则热更新（Merge.yaml + Script.js）")
-                } else {
-                    lastErrorMessage = "配置已重载，但置顶规则校验仍存在问题：\(result.ruleValidation.issues.joined(separator: "；"))"
+                case .vergeController:
+                    let patcher = ClashVergeConfigPatcher(
+                        managedProviderName: settings.ruleProviderName,
+                        blockProviderName: settings.blockRuleProviderName
+                    )
+                    let result = try await patcher.applyAndReload(
+                        ruleSets: ruleSets,
+                        wgOutboundName: outbound,
+                        allowLAN: settings.allowLAN,
+                        client: client
+                    )
+                    if result.ruleValidation.isValid {
+                        recordValidOutboundIfSafe(outbound, for: .vergeController)
+                        await persistSettingsSilently()
+                        lastErrorMessage = nil
+                        showNotice("已完成 Clash Verge Rev 持久化修补与规则热更新（Merge.yaml + Script.js）")
+                    } else {
+                        lastErrorMessage = "配置已重载，但置顶规则校验仍存在问题：\(result.ruleValidation.issues.joined(separator: "；"))"
+                    }
+
+                case .standaloneCore:
+                    isPatchingConfig = false
+                    await watchdog.endConfigReload()
+                    await trafficCollector?.endReloadSuppression()
+                    return false
                 }
 
-            case .standaloneCore:
-                isPatchingConfig = false
+                // 显式结束重载并开启 6s / 2.5s 重载后冷却抑制窗口（避免异步 Task 竞态）
                 await watchdog.endConfigReload()
                 await trafficCollector?.endReloadSuppression()
+                isPatchingConfig = false
+
+                await watchdog.arm()
+                await watchdog.updateSettings(settings)
+                await closeConnectionsForApps(apps.filter(\.enabled))
+                await refreshProxies(silent: true)
+                recomputeProtectionEvaluation()
+                return true
+            } catch {
+                await watchdog.endConfigReload()
+                await trafficCollector?.endReloadSuppression()
+                isPatchingConfig = false
+                lastErrorMessage = "一键修复失败：\(error.localizedDescription)"
                 return false
             }
-
-            // 显式结束重载并开启 6s / 2.5s 重载后冷却抑制窗口（避免异步 Task 竞态）
-            await watchdog.endConfigReload()
-            await trafficCollector?.endReloadSuppression()
-            isPatchingConfig = false
-
-            await watchdog.arm()
-            await watchdog.updateSettings(settings)
-            _ = await watchdog.pollOnce(forceDelayProbe: false)
-            await refreshProxies(silent: true)
-            await syncGuardianNow(forceFlushDNS: false)
-            recomputeProtectionEvaluation()
-            return true
-        } catch {
-            await watchdog.endConfigReload()
-            await trafficCollector?.endReloadSuppression()
-            isPatchingConfig = false
-            lastErrorMessage = "一键修复失败：\(error.localizedDescription)"
-            return false
         }
     }
 
@@ -993,7 +1125,7 @@ public final class AppCoordinator: ObservableObject {
             apps: apps,
             masterEnabled: settings.masterEnabled,
             blockAllManaged: settings.blockAllManaged,
-            forceBlockAll: liveVPN.lineDownBlocked,
+            forceBlockAll: liveVPN.lineDownBlocked || isSmartNodeUnsafeSelection,
             egressProbePath: bundleEnvironment.bundledEgressProbeURL?.path
         )
     }
@@ -1160,6 +1292,53 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
+    // MARK: - Zero-Leak Transition Barrier & Smart Switching (v1.5 / K7)
+
+    private func withTransitionBarrier<T>(_ operation: () async -> T) async -> T {
+        transitionBlockingCount += 1
+        let becameActive = !isTransitionBlocking
+        isTransitionBlocking = true
+        if becameActive {
+            await syncGuardianNow(forceFlushDNS: false)
+        }
+
+        let result = await operation()
+
+        transitionBlockingCount = max(0, transitionBlockingCount - 1)
+        if transitionBlockingCount == 0 {
+            isTransitionBlocking = false
+            _ = await watchdog.pollOnce(forceDelayProbe: false)
+            await syncGuardianNow(forceFlushDNS: true)
+            recomputeProtectionEvaluation()
+        }
+        return result
+    }
+
+    private func rememberedOutbound(for mode: AccessMode) -> String? {
+        guard let raw = settings.outboundByClient[mode.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    private func recordValidOutboundIfSafe(_ name: String, for mode: AccessMode, in proxies: [String: ClashProxyInfo]? = nil) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let proxies, !proxies.isEmpty {
+            guard ClashRuleValidator.validateOutboundSafety(outboundName: trimmed, proxies: proxies).isValid else {
+                return
+            }
+        } else if !proxiesMap.isEmpty {
+            guard ClashRuleValidator.validateOutboundSafety(outboundName: trimmed, proxies: proxiesMap).isValid else {
+                return
+            }
+        } else if ClashProxyInfo.builtInNonProxyNames.contains(trimmed.uppercased()) {
+            return
+        }
+        settings.outboundByClient[mode.rawValue] = trimmed
+    }
+
     @discardableResult
     public func syncGuardianNow(forceFlushDNS: Bool = false) async -> Bool {
         refreshGuardianInstallState()
@@ -1174,22 +1353,33 @@ public final class AppCoordinator: ObservableObject {
         }
 
         let effectiveMaster = settings.masterEnabled && settings.onCoreDown == .blockNetwork
-        let vpnHealthy = health.coreReachable && health.tunInterfaceActive && health.isRuleMode
+        let transitionActive = isTransitionBlocking
+        let rawVPNHealthy = health.coreReachable && health.tunInterfaceActive && health.isRuleMode
+        let lineBlocked = liveVPN.lineDownBlocked || isSmartNodeUnsafeSelection
+        let fullyHealthyRules = health.rulesValid
+            && health.outboundSafety.isValid
+            && !lineBlocked
+            && !transitionActive
+
         let config = GuardianConfig(
             masterEnabled: effectiveMaster,
             allowLAN: settings.allowLAN,
             apps: apps.map { GuardianAppEntry(from: $0) },
-            vpnHealthy: vpnHealthy,
+            vpnHealthy: rawVPNHealthy && !transitionActive,
             clashAPIURL: settings.clashAPIURL,
-            expectedRuleProvidersHealthy: health.rulesValid,
-            flushDNSNonce: flushDNSNonce
+            expectedRuleProvidersHealthy: fullyHealthyRules,
+            flushDNSNonce: flushDNSNonce,
+            transitionBlocking: transitionActive
         )
 
         do {
             let status = try await guardianIPCClient.syncConfig(config)
             guardianStatus = status
-            lastSyncedGuardianVPNHealthy = vpnHealthy
+            lastSyncedGuardianVPNHealthy = rawVPNHealthy
             lastSyncedGuardianRulesValid = health.rulesValid
+            lastSyncedGuardianOutboundValid = health.outboundSafety.isValid
+            lastSyncedGuardianLineDownBlocked = lineBlocked
+            lastSyncedGuardianTransitionBlocking = transitionActive
             if forceFlushDNS {
                 if let flushedStatus = try? await guardianIPCClient.flushDNS() {
                     guardianStatus = flushedStatus
@@ -1246,13 +1436,263 @@ public final class AppCoordinator: ObservableObject {
                 await self?.handleWatchdogBlockStateChanged(blocked: blocked, reason: reason)
             },
             onAutoHealNeeded: { [weak self] reasons in
-                await self?.applyAutoHealIfNeeded(reasons: reasons)
+                Task { @MainActor [weak self] in
+                    await self?.applyAutoHealIfNeeded(reasons: reasons)
+                }
             },
             onAlert: { [weak self] type, detail in
                 await self?.recordAlert(type: type, appID: nil, detail: detail)
+            },
+            onProxiesUpdated: { [weak self] proxies in
+                Task { @MainActor [weak self] in
+                    await self?.handleLiveProxiesUpdated(proxies)
+                }
+            },
+            onRunningClientSwitchDetected: { [weak self] newMode in
+                Task { @MainActor [weak self] in
+                    await self?.handleRunningClientSwitchDetected(newMode)
+                }
             }
         )
         await watchdog.start()
+    }
+
+    private func handleRunningClientSwitchDetected(_ newMode: AccessMode) async {
+        guard !isSwitchingClient else { return }
+        guard newMode != settings.accessMode, newMode.isImplemented else { return }
+
+        isSwitchingClient = true
+        defer { isSwitchingClient = false }
+
+        await withTransitionBarrier {
+            let candidates = discovery.discoverCandidates(for: newMode)
+            guard let reachable = await probeFirstReachableClient(candidates: candidates) else {
+                return
+            }
+
+            let oldMode = settings.accessMode
+            if health.outboundSafety.isValid {
+                recordValidOutboundIfSafe(settings.wgOutboundName, for: oldMode)
+            }
+
+            discoveryResults = discovery.discoverAll()
+            lastDiscovery = reachable.result
+            settings.accessMode = newMode
+            settings.clashAPIURL = reachable.result.apiURL
+            if !hasManualSecretStored {
+                discoveredSecret = reachable.result.secret
+            }
+            syncRuleProviderPaths(for: newMode)
+
+            proxiesMap = reachable.proxies
+            availableProxies = Self.sortProxies(Array(reachable.proxies.values))
+            isSmartNodeUnsafeSelection = false
+            smartNodeUnsafeReason = nil
+
+            let remembered = rememberedOutbound(for: newMode)
+            if let remembered {
+                settings.wgOutboundName = remembered
+            }
+
+            clashClient = reachable.client
+            await persistSettings()
+            await watchdog.updateSettings(settings)
+            await watchdog.updateClient(reachable.client)
+            await restartTrafficCollector()
+
+            let resolution = SmartOutboundResolver.resolve(
+                currentOutbound: settings.wgOutboundName,
+                rememberedOutbound: remembered,
+                proxies: reachable.proxies,
+                autoFollowActiveNode: settings.autoFollowActiveNode
+            )
+            await applyResolvedOutboundAfterClientSwitch(
+                resolution,
+                targetMode: newMode,
+                showAutoSwitchNotice: true
+            )
+        }
+    }
+
+    private func probeFirstReachableClient(
+        candidates: [ClashDiscoveryResult]
+    ) async -> (result: ClashDiscoveryResult, client: ClashAPIClient, proxies: [String: ClashProxyInfo])? {
+        var seenURLs = Set<String>()
+        for candidate in candidates {
+            guard seenURLs.insert(candidate.apiURL).inserted else { continue }
+            let effectiveSecret = hasManualSecretStored ? resolvedClashSecret() : candidate.secret
+            guard let candidateClient = try? ClashAPIClient(urlString: candidate.apiURL, secret: effectiveSecret) else {
+                continue
+            }
+            if let proxies = try? await fetchMergedProxies(using: candidateClient) {
+                return (candidate, candidateClient, proxies)
+            }
+        }
+        return nil
+    }
+
+    private func applyResolvedOutboundAfterClientSwitch(
+        _ resolution: OutboundResolutionResult,
+        targetMode: AccessMode,
+        showAutoSwitchNotice: Bool
+    ) async {
+        switch resolution {
+        case .keepCurrent(let resolvedName, _), .switchTo(let resolvedName, _, _, _):
+            isSmartNodeUnsafeSelection = false
+            smartNodeUnsafeReason = nil
+            settings.wgOutboundName = resolvedName
+            settings.outboundByClient[targetMode.rawValue] = resolvedName
+            await persistSettings()
+            await watchdog.updateSettings(settings)
+            await watchdog.arm()
+
+            let repaired = await applyOneClickRepair()
+            if !repaired {
+                await syncRulesToClash(suppressOfflineError: true)
+            }
+            await closeConnectionsForApps(apps.filter(\.enabled))
+            lastErrorMessage = nil
+            if showAutoSwitchNotice {
+                showNotice("已自动识别并切换至 \(targetMode.displayName)（节点：\(resolvedName)）")
+            }
+
+        case .unsafeActiveSelection(let name, let type, let reason):
+            await engageFailClosedUnsafeSelection(
+                name: name,
+                type: type,
+                reason: reason,
+                noticePrefix: "已切换至 \(targetMode.displayName)，检测到当前切至 \(name)（\(type)），围栏已自动封闭防直连泄漏"
+            )
+
+        case .unavailable(let reason):
+            isSmartNodeUnsafeSelection = false
+            smartNodeUnsafeReason = nil
+            await persistSettings()
+            await watchdog.updateSettings(settings)
+            await syncRulesToClash(suppressOfflineError: true)
+            await closeConnectionsForApps(apps.filter(\.enabled))
+            await syncGuardianNow(forceFlushDNS: false)
+            recomputeProtectionEvaluation()
+            lastErrorMessage = "已切换至 \(targetMode.displayName)，但未找到可用独立代理节点（\(reason)），围栏已保持封闭"
+        }
+    }
+
+    private func handleLiveProxiesUpdated(_ proxies: [String: ClashProxyInfo]) async {
+        if proxiesMap != proxies {
+            proxiesMap = proxies
+            let sorted = Self.sortProxies(Array(proxies.values))
+            if availableProxies != sorted {
+                availableProxies = sorted
+            }
+        }
+
+        let currentOutbound = settings.wgOutboundName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !currentOutbound.isEmpty {
+            let previousRemembered = settings.outboundByClient[settings.accessMode.rawValue]
+            recordValidOutboundIfSafe(currentOutbound, for: settings.accessMode, in: proxies)
+            if settings.outboundByClient[settings.accessMode.rawValue] != previousRemembered {
+                await persistSettingsSilently()
+            }
+        }
+
+        guard !isSwitchingClient else { return }
+
+        let resolution = SmartOutboundResolver.resolve(
+            currentOutbound: settings.wgOutboundName,
+            rememberedOutbound: rememberedOutbound(for: settings.accessMode),
+            proxies: proxies,
+            autoFollowActiveNode: settings.autoFollowActiveNode
+        )
+
+        switch resolution {
+        case .keepCurrent:
+            if isSmartNodeUnsafeSelection {
+                isSmartNodeUnsafeSelection = false
+                smartNodeUnsafeReason = nil
+                lastErrorMessage = nil
+                await trafficCollector?.beginReloadSuppression()
+                await syncRulesToClash(suppressOfflineError: true)
+                await syncGuardianNow(forceFlushDNS: true)
+                await trafficCollector?.endReloadSuppression()
+                recomputeProtectionEvaluation()
+                showNotice("代理节点已恢复合规（\(settings.wgOutboundName)），围栏已解除封闭")
+            }
+
+        case .switchTo(let newName, let newType, _, _):
+            guard !isSwitchingOutbound, !isPatchingConfig else { return }
+            await applySmartOutboundSwitch(
+                newName: newName,
+                detail: "已自动识别新代理节点：\(newName)（\(newType)）"
+            )
+
+        case .unsafeActiveSelection(let name, let type, let reason):
+            await engageFailClosedUnsafeSelection(
+                name: name,
+                type: type,
+                reason: reason,
+                noticePrefix: "检测到 Clash 当前切至 \(name)（\(type)），围栏已自动封闭防直连泄漏"
+            )
+
+        case .unavailable:
+            if isSmartNodeUnsafeSelection {
+                isSmartNodeUnsafeSelection = false
+                smartNodeUnsafeReason = nil
+            }
+            await syncGuardianNow(forceFlushDNS: false)
+            recomputeProtectionEvaluation()
+        }
+    }
+
+    private func applySmartOutboundSwitch(newName: String, detail: String) async {
+        guard !isSwitchingOutbound, !isPatchingConfig else { return }
+        isSwitchingOutbound = true
+        defer { isSwitchingOutbound = false }
+
+        await withTransitionBarrier {
+            isSmartNodeUnsafeSelection = false
+            smartNodeUnsafeReason = nil
+            settings.wgOutboundName = newName
+            settings.outboundByClient[settings.accessMode.rawValue] = newName
+            await persistSettings()
+            await watchdog.updateSettings(settings)
+            await watchdog.arm()
+
+            let repaired = await applyOneClickRepair()
+            if !repaired {
+                await syncRulesToClash(suppressOfflineError: true)
+            }
+            await closeConnectionsForApps(apps.filter(\.enabled))
+        }
+        lastErrorMessage = nil
+        showNotice(detail)
+    }
+
+    private func engageFailClosedUnsafeSelection(
+        name: String,
+        type: String,
+        reason: String,
+        noticePrefix: String
+    ) async {
+        if isSmartNodeUnsafeSelection && smartNodeUnsafeReason == reason {
+            await syncGuardianNow(forceFlushDNS: false)
+            recomputeProtectionEvaluation()
+            return
+        }
+        isSmartNodeUnsafeSelection = true
+        smartNodeUnsafeReason = reason
+        await persistSettingsSilently()
+        await watchdog.updateSettings(settings)
+        guard settings.masterEnabled else {
+            recomputeProtectionEvaluation()
+            return
+        }
+        await trafficCollector?.beginReloadSuppression()
+        await syncRulesToClash(suppressOfflineError: true)
+        await closeConnectionsForApps(apps.filter(\.enabled))
+        await syncGuardianNow(forceFlushDNS: true)
+        await trafficCollector?.endReloadSuppression()
+        recomputeProtectionEvaluation()
+        showNotice(noticePrefix)
     }
 
     private func handleWatchdogHealthUpdate(_ newHealth: HealthStatus, snapshot: LiveVPNStatus) async {
@@ -1299,8 +1739,16 @@ public final class AppCoordinator: ObservableObject {
             }
         }
 
-        let vpnHealthy = newHealth.coreReachable && newHealth.tunInterfaceActive && newHealth.isRuleMode
-        if lastSyncedGuardianVPNHealthy != vpnHealthy || lastSyncedGuardianRulesValid != newHealth.rulesValid {
+        let currentVPNHealthy = newHealth.coreReachable && newHealth.tunInterfaceActive && newHealth.isRuleMode
+        let currentOutboundValid = newHealth.outboundSafety.isValid
+        let currentLineBlocked = snapshot.lineDownBlocked || isSmartNodeUnsafeSelection
+        let currentTransitionBlocking = isTransitionBlocking
+
+        if lastSyncedGuardianVPNHealthy != currentVPNHealthy
+            || lastSyncedGuardianRulesValid != newHealth.rulesValid
+            || lastSyncedGuardianOutboundValid != currentOutboundValid
+            || lastSyncedGuardianLineDownBlocked != currentLineBlocked
+            || lastSyncedGuardianTransitionBlocking != currentTransitionBlocking {
             await syncGuardianNow(forceFlushDNS: false)
         }
     }
@@ -1577,14 +2025,18 @@ public final class AppCoordinator: ObservableObject {
 
     public func recomputeProtectionEvaluation() {
         let hasAnyAnomaly = !offRouteAppIDs.isEmpty || !bypassFindings.isEmpty
-        let next = ProtectionEvaluator.evaluate(
+        var next = ProtectionEvaluator.evaluate(
             settings: settings,
             health: health,
             guardianStatus: guardianStatus,
             consecutiveCoreFailures: liveVPN.consecutiveCoreFailures,
-            lineDownBlocked: liveVPN.lineDownBlocked,
+            lineDownBlocked: liveVPN.lineDownBlocked || isSmartNodeUnsafeSelection,
             hasOffRouteOrBypassAlert: hasAnyAnomaly
         )
+        if isSmartNodeUnsafeSelection, let reason = smartNodeUnsafeReason, case .lineDownBlocked = next.state {
+            next.state = .lineDownBlocked(reason: reason)
+            next.detail = reason
+        }
         if next != protectionEvaluation {
             protectionEvaluation = next
         }

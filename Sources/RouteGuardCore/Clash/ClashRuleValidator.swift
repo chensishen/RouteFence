@@ -115,7 +115,7 @@ public enum ClashRuleValidator {
 
         guard proxyUpper == "DIRECT" else { return false }
 
-        if typeUpper == "IP-CIDR" || typeUpper == "IP-CIDR6" {
+        if typeUpper == "IP-CIDR" || typeUpper == "IPCIDR" || typeUpper == "IP-CIDR6" || typeUpper == "IPCIDR6" {
             let cidrPart = payloadUpper.split(separator: ",").first.map(String.init) ?? payloadUpper
             if cidrPart.hasSuffix("/32") || cidrPart.hasSuffix("/128") {
                 return true
@@ -135,7 +135,7 @@ public enum ClashRuleValidator {
             if typeUpper == "GEOSITE" && (payloadUpper == "PRIVATE" || payloadUpper == "LAN") {
                 return true
             }
-            if typeUpper == "RULE-SET" && (payloadUpper.contains("LAN") || payloadUpper.contains("PRIVATE")) {
+            if (typeUpper == "RULE-SET" || typeUpper == "RULESET") && (payloadUpper.contains("LAN") || payloadUpper.contains("PRIVATE")) {
                 return true
             }
         }

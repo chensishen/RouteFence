@@ -121,6 +121,8 @@ public final class AppCoordinator: ObservableObject {
     private var lastSyncedGuardianVPNHealthy: Bool?
     private var lastSyncedGuardianRulesValid: Bool?
     private var lastTodaySummaryRefreshAt: Date = .distantPast
+    private var lastHealthPublishAt: Date = .distantPast
+    private var lastSecretRefreshAttemptAt: Date = .distantPast
     private var guardianSyncTask: Task<Void, Never>?
     private var noticeDismissTask: Task<Void, Never>?
     private var notificationAuthRequested: Bool = false
@@ -144,9 +146,13 @@ public final class AppCoordinator: ObservableObject {
             }
         }
         self.secretStore = SecretStore()
-        self.discovery = ClashConfigDiscovery()
+        let discoveryService = ClashConfigDiscovery()
+        self.discovery = discoveryService
         self.watchdog = WatchdogService(
             settings: AppSettings(),
+            dnsConfigFallback: { mode in
+                discoveryService.readDNSConfig(for: mode)
+            },
             coreMonitor: CoreProcessMonitor()
         )
         if let db = self.database {
@@ -828,14 +834,6 @@ public final class AppCoordinator: ObservableObject {
         await watchdog.beginConfigReload()
         await trafficCollector?.beginReloadSuppression()
 
-        defer {
-            isPatchingConfig = false
-            Task { [watchdog, trafficCollector] in
-                await watchdog.endConfigReload()
-                await trafficCollector?.endReloadSuppression()
-            }
-        }
-
         let ruleSets = buildCurrentRuleSets()
 
         do {
@@ -876,8 +874,16 @@ public final class AppCoordinator: ObservableObject {
                 }
 
             case .standaloneCore:
+                isPatchingConfig = false
+                await watchdog.endConfigReload()
+                await trafficCollector?.endReloadSuppression()
                 return false
             }
+
+            // 显式结束重载并开启 6s / 2.5s 重载后冷却抑制窗口（避免异步 Task 竞态）
+            await watchdog.endConfigReload()
+            await trafficCollector?.endReloadSuppression()
+            isPatchingConfig = false
 
             await watchdog.arm()
             await watchdog.updateSettings(settings)
@@ -887,6 +893,9 @@ public final class AppCoordinator: ObservableObject {
             recomputeProtectionEvaluation()
             return true
         } catch {
+            await watchdog.endConfigReload()
+            await trafficCollector?.endReloadSuppression()
+            isPatchingConfig = false
             lastErrorMessage = "一键修复失败：\(error.localizedDescription)"
             return false
         }
@@ -1138,8 +1147,10 @@ public final class AppCoordinator: ObservableObject {
                 guard let self else { return }
                 if self.guardianInstaller.isInstalled() {
                     if let status = try? await self.guardianIPCClient.fetchStatus() {
-                        self.guardianStatus = status
-                        self.recomputeProtectionEvaluation()
+                        if !Self.guardianStatusEquivalentIgnoringTimestamp(self.guardianStatus, status) {
+                            self.guardianStatus = status
+                            self.recomputeProtectionEvaluation()
+                        }
                     } else {
                         _ = await self.syncGuardianNow(forceFlushDNS: false)
                     }
@@ -1181,9 +1192,31 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func handleWatchdogHealthUpdate(_ newHealth: HealthStatus, snapshot: LiveVPNStatus) async {
-        self.health = newHealth
-        self.liveVPN = snapshot
-        recomputeProtectionEvaluation()
+        let now = newHealth.checkedAt
+        let healthChanged = !Self.healthEquivalentIgnoringTimestamp(self.health, newHealth)
+        let snapshotChanged = !Self.liveVPNEquivalentIgnoringTimestamp(self.liveVPN, snapshot)
+        let shouldRefreshTimestamp = now.timeIntervalSince(lastHealthPublishAt) >= 5.0
+
+        if healthChanged || snapshotChanged || shouldRefreshTimestamp {
+            self.health = newHealth
+            self.liveVPN = snapshot
+            self.lastHealthPublishAt = now
+            recomputeProtectionEvaluation()
+        }
+
+        // 若控制口探测失败且未配置手动密钥，自动检测 Clash 客户端是否因重启轮换了随机 secret，避免持续 401
+        if !newHealth.coreReachable && !hasManualSecretStored && !isPatchingConfig {
+            if now.timeIntervalSince(lastSecretRefreshAttemptAt) >= 2.0 {
+                lastSecretRefreshAttemptAt = now
+                let freshSecret = discovery.readSecret(for: settings.accessMode)
+                if !freshSecret.isEmpty && freshSecret != discoveredSecret {
+                    discoveredSecret = freshSecret
+                    rebuildClashClient()
+                    await watchdog.updateClient(clashClient)
+                    await restartTrafficCollector()
+                }
+            }
+        }
 
         let vpnHealthy = newHealth.coreReachable && newHealth.tunInterfaceActive && newHealth.isRuleMode
         if lastSyncedGuardianVPNHealthy != vpnHealthy || lastSyncedGuardianRulesValid != newHealth.rulesValid {
@@ -1246,9 +1279,15 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func handleTrafficSnapshot(_ result: TrafficSnapshotResult) async {
-        self.liveConnections = result.liveConnections
-        self.perAppActiveCounts = result.perAppActiveCounts
-        self.offRouteAppIDs = result.offRouteAppIDs
+        if self.liveConnections != result.liveConnections {
+            self.liveConnections = result.liveConnections
+        }
+        if self.perAppActiveCounts != result.perAppActiveCounts {
+            self.perAppActiveCounts = result.perAppActiveCounts
+        }
+        if self.offRouteAppIDs != result.offRouteAppIDs {
+            self.offRouteAppIDs = result.offRouteAppIDs
+        }
 
         if !result.emittedAlerts.isEmpty {
             self.alerts.insert(contentsOf: result.emittedAlerts.reversed(), at: 0)
@@ -1355,7 +1394,9 @@ public final class AppCoordinator: ObservableObject {
                 map[app.id] = summary
             }
         }
-        todayAppSummaries = map
+        if todayAppSummaries != map {
+            todayAppSummaries = map
+        }
     }
 
     public func refreshStats(for range: StatsRange) async {
@@ -1455,7 +1496,7 @@ public final class AppCoordinator: ObservableObject {
 
     public func recomputeProtectionEvaluation() {
         let hasAnyAnomaly = !offRouteAppIDs.isEmpty || !bypassFindings.isEmpty
-        protectionEvaluation = ProtectionEvaluator.evaluate(
+        let next = ProtectionEvaluator.evaluate(
             settings: settings,
             health: health,
             guardianStatus: guardianStatus,
@@ -1463,6 +1504,27 @@ public final class AppCoordinator: ObservableObject {
             lineDownBlocked: liveVPN.lineDownBlocked,
             hasOffRouteOrBypassAlert: hasAnyAnomaly
         )
+        if next != protectionEvaluation {
+            protectionEvaluation = next
+        }
+    }
+
+    private static func healthEquivalentIgnoringTimestamp(_ lhs: HealthStatus, _ rhs: HealthStatus) -> Bool {
+        var normalizedLHS = lhs
+        normalizedLHS.checkedAt = rhs.checkedAt
+        return normalizedLHS == rhs
+    }
+
+    private static func liveVPNEquivalentIgnoringTimestamp(_ lhs: LiveVPNStatus, _ rhs: LiveVPNStatus) -> Bool {
+        var normalizedLHS = lhs
+        normalizedLHS.checkedAt = rhs.checkedAt
+        return normalizedLHS == rhs
+    }
+
+    private static func guardianStatusEquivalentIgnoringTimestamp(_ lhs: GuardianStatus?, _ rhs: GuardianStatus) -> Bool {
+        guard var normalizedLHS = lhs else { return false }
+        normalizedLHS.updatedAt = rhs.updatedAt
+        return normalizedLHS == rhs
     }
 
     public func badge(for app: ManagedApp) -> AppProtectionBadge {

@@ -7,6 +7,7 @@ import Testing
 
 private actor MockWatchdogClashClient: ClashAPIControlling {
     var configError: Error?
+    var proxiesError: Error?
     var config = ClashConfig(
         mode: "rule",
         ipv6: false,
@@ -48,6 +49,10 @@ private actor MockWatchdogClashClient: ClashAPIControlling {
         self.configError = error
     }
 
+    func setProxiesError(_ error: Error?) {
+        self.proxiesError = error
+    }
+
     func setConfig(_ config: ClashConfig) {
         self.config = config
     }
@@ -87,7 +92,8 @@ private actor MockWatchdogClashClient: ClashAPIControlling {
     func updateRuleProvider(name: String) async throws {}
 
     func getProxies() async throws -> ClashProxiesResponse {
-        ClashProxiesResponse(proxies: proxies)
+        if let proxiesError { throw proxiesError }
+        return ClashProxiesResponse(proxies: proxies)
     }
 
     func measureProxyDelay(name: String, testURL: String, timeoutMs: Int) async throws -> Int {
@@ -411,6 +417,94 @@ struct WatchdogLineHealthTests {
         let recovered = await watchdog.pollOnce(now: t0.addingTimeInterval(1.5))
         #expect(recovered.coreReachable == true)
         #expect(await watchdog.consecutiveCoreFailures == 0)
+    }
+
+    @Test("Regression: Watchdog uses DNS disk fallback when Mihomo /configs omits dns, and does not auto-heal valid Mihomo IPCIDR rules")
+    func watchdogDNSFallbackAndMihomoIPCIDRNoFalseAlerts() async {
+        let mockClient = MockWatchdogClashClient()
+        // Simulate real Mihomo v1.19.x /configs (no `dns` object) and /rules (`IPCIDR`, `RuleSet`)
+        await mockClient.setConfig(ClashConfig(
+            mode: "rule",
+            ipv6: false,
+            findProcessMode: "always",
+            allowLan: false,
+            tun: ClashTUNConfig(enable: true, stack: "Mixed", autoRoute: true),
+            dns: nil
+        ))
+        await mockClient.setRules([
+            ClashRule(type: "IPCIDR", payload: "35.212.194.50/32", proxy: "DIRECT"),
+            ClashRule(type: "IPCIDR", payload: "127.0.0.0/8", proxy: "DIRECT"),
+            ClashRule(type: "RuleSet", payload: "managed-apps-block", proxy: "REJECT"),
+            ClashRule(type: "RuleSet", payload: "managed-apps", proxy: "US-Reality"),
+            ClashRule(type: "Match", payload: "", proxy: "PROXY")
+        ])
+
+        let recorder = EventRecorder()
+        let watchdog = WatchdogService(
+            settings: makeSettings(outbound: "US-Reality"),
+            clashClient: mockClient,
+            tunInspector: { [TUNInterfaceInspector.TUNInterfaceInfo(name: "utun4", addresses: ["198.18.0.1"])] },
+            dnsConfigFallback: { _ in ClashDNSConfig(enable: true, ipv6: false, respectRules: true) },
+            coreMonitor: CoreProcessMonitor { _, _ in "" },
+            onAutoHealNeeded: { reasons in await recorder.recordAutoHeal(reasons) },
+            onAlert: { type, detail in await recorder.recordAlert(type, detail) }
+        )
+
+        let health = await watchdog.pollOnce(now: Date(timeIntervalSince1970: 6000))
+        #expect(health.coreReachable == true)
+        #expect(health.rulesValid == true)
+        #expect(health.ruleValidationIssues.isEmpty)
+        #expect(health.dnsRespectRules == true)
+        #expect(health.dnsIPv6Enabled == false)
+        #expect(health.outboundSafety == .validProxyLeaf)
+        #expect(await recorder.autoHealEvents.isEmpty)
+        #expect(await recorder.alerts.isEmpty)
+    }
+
+    @Test("Regression: Transient /proxies failure or reload window does not falsely trip lineDownBlocked")
+    func transientProxiesErrorDoesNotFalseTripLineDownBlock() async {
+        let mockClient = MockWatchdogClashClient()
+        let recorder = EventRecorder()
+        let watchdog = WatchdogService(
+            settings: makeSettings(outbound: "US-Oregon-WG"),
+            clashClient: mockClient,
+            tunInspector: { [TUNInterfaceInspector.TUNInterfaceInfo(name: "utun5", addresses: ["198.18.0.1"])] },
+            coreMonitor: CoreProcessMonitor { _, _ in "" },
+            onBlockStateChanged: { blocked, reason in await recorder.recordBlock(blocked, reason) }
+        )
+
+        let t0 = Date(timeIntervalSince1970: 7000)
+        // Initial healthy poll
+        let initial = await watchdog.pollOnce(now: t0)
+        #expect(initial.outboundSafety == .validProxyLeaf)
+        #expect(await watchdog.lineDownBlocked == false)
+
+        // Single transient /proxies error preserves valid outboundSafety without closing connections
+        await mockClient.setProxiesError(ClashAPIError.timeout)
+        let after1Fail = await watchdog.pollOnce(now: t0.addingTimeInterval(0.5))
+        #expect(after1Fail.outboundSafety == .validProxyLeaf)
+        #expect(await watchdog.lineDownBlocked == false)
+        #expect(await mockClient.closeAllConnectionsCount == 0)
+
+        // During reload suppression, even repeated /proxies failures do not newly trip lineDownBlocked
+        await watchdog.beginConfigReload(now: t0.addingTimeInterval(1.0))
+        let duringReload = await watchdog.pollOnce(now: t0.addingTimeInterval(1.5))
+        #expect(duringReload.outboundSafety == .validProxyLeaf)
+        #expect(await watchdog.lineDownBlocked == false)
+        await watchdog.endConfigReload(now: t0.addingTimeInterval(2.0))
+
+        // After cooldown expires, 2 consecutive /proxies errors outside reload DO degrade and block
+        let afterCooldown = await watchdog.pollOnce(now: t0.addingTimeInterval(9.0))
+        #expect(!afterCooldown.outboundSafety.isValid)
+        #expect(await watchdog.lineDownBlocked == true)
+        #expect(await mockClient.closeAllConnectionsCount == 1)
+
+        // Recovery clears lineDownBlocked
+        await mockClient.setProxiesError(nil)
+        let recovered = await watchdog.pollOnce(now: t0.addingTimeInterval(9.5))
+        #expect(recovered.outboundSafety == .validProxyLeaf)
+        #expect(await watchdog.lineDownBlocked == false)
+        #expect(await recorder.blockEvents.count == 2)
     }
 
     @Test("CoreProcessMonitor distinguishes external Clash cores from embedded RouteGuard mihomo")

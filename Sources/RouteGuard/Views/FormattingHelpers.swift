@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 import RouteGuardCore
 import SwiftUI
 
@@ -7,26 +8,42 @@ import SwiftUI
 public typealias ViewState<Value> = SwiftUI.State<Value>
 
 public enum RouteFenceFormatters {
+    private struct FormatterCache: @unchecked Sendable {
+        let byteFormatter: ByteCountFormatter
+        let shortDateTimeFormatter: DateFormatter
+        let hourLabelFormatter: DateFormatter
+
+        init() {
+            let bf = ByteCountFormatter()
+            bf.countStyle = .binary
+            bf.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
+            self.byteFormatter = bf
+
+            let dt = DateFormatter()
+            dt.locale = Locale(identifier: "zh_CN")
+            dt.dateFormat = "MM-dd HH:mm:ss"
+            self.shortDateTimeFormatter = dt
+
+            let hl = DateFormatter()
+            hl.dateFormat = "HH:00"
+            self.hourLabelFormatter = hl
+        }
+    }
+
+    private static let cacheLock = OSAllocatedUnfairLock(initialState: FormatterCache())
+
     public static func bytes(_ count: Int64) -> String {
         let clamped = max(0, count)
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .binary
-        formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB, .useTB]
-        return formatter.string(fromByteCount: clamped)
+        return cacheLock.withLock { $0.byteFormatter.string(fromByteCount: clamped) }
     }
 
     public static func shortDateTime(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "MM-dd HH:mm:ss"
-        return formatter.string(from: date)
+        cacheLock.withLock { $0.shortDateTimeFormatter.string(from: date) }
     }
 
     public static func hourLabel(_ timestamp: Int64) -> String {
         let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:00"
-        return formatter.string(from: date)
+        return cacheLock.withLock { $0.hourLabelFormatter.string(from: date) }
     }
 
     public static func shortDayLabel(_ day: String) -> String {
@@ -127,8 +144,26 @@ public struct AppIconView: View {
     public let bundlePath: String
     public var size: CGFloat = 28
 
+    @MainActor
+    private static let iconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 128
+        return cache
+    }()
+
+    @MainActor
+    private static func cachedIcon(for path: String) -> NSImage {
+        let key = path as NSString
+        if let cached = iconCache.object(forKey: key) {
+            return cached
+        }
+        let icon = NSWorkspace.shared.icon(forFile: path)
+        iconCache.setObject(icon, forKey: key)
+        return icon
+    }
+
     public var body: some View {
-        Image(nsImage: NSWorkspace.shared.icon(forFile: bundlePath))
+        Image(nsImage: Self.cachedIcon(for: bundlePath))
             .resizable()
             .interpolation(.high)
             .aspectRatio(contentMode: .fit)

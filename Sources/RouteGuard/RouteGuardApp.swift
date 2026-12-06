@@ -88,9 +88,22 @@ struct RouteGuardApp: App {
 private struct MenuBarStatusIcon: View {
     let light: StatusLightColor
 
+    @MainActor
+    private static var imageCache: [StatusLightColor: NSImage] = [:]
+
     var body: some View {
-        Image(nsImage: Self.renderStatusImage(for: light))
+        Image(nsImage: Self.cachedStatusImage(for: light))
             .accessibilityLabel("RouteFence 线路围栏")
+    }
+
+    @MainActor
+    private static func cachedStatusImage(for light: StatusLightColor) -> NSImage {
+        if let cached = imageCache[light] {
+            return cached
+        }
+        let image = renderStatusImage(for: light)
+        imageCache[light] = image
+        return image
     }
 
     private static func renderStatusImage(for light: StatusLightColor) -> NSImage {

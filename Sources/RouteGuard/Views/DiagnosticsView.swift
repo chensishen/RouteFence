@@ -379,7 +379,7 @@ public struct DiagnosticsView: View {
                     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
             } else {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(coordinator.alerts) { alert in
                         HStack(alignment: .top, spacing: 10) {
                             Text(alert.type.displayName)

@@ -58,6 +58,7 @@ public struct LiveVPNStatus: Equatable, Sendable {
 /// - K5：非 WireGuard 叶子或策略组出站立即触发 `lineDownBlocked` 并关闭存量连接，恢复合规节点后自动解除
 public actor WatchdogService {
     public typealias TUNInspector = @Sendable () -> [TUNInterfaceInspector.TUNInterfaceInfo]
+    public typealias DNSConfigFallback = @Sendable (AccessMode) -> ClashDNSConfig?
     public typealias HealthUpdateHandler = @Sendable (HealthStatus, LiveVPNStatus) async -> Void
     public typealias BlockStateChangeHandler = @Sendable (_ lineDownBlocked: Bool, _ reason: String?) async -> Void
     public typealias AutoHealHandler = @Sendable (_ reasons: [String]) async -> Void
@@ -82,6 +83,7 @@ public actor WatchdogService {
 
     private var clashClient: (any ClashAPIControlling)?
     private let tunInspector: TUNInspector
+    private let dnsConfigFallback: DNSConfigFallback?
     private let coreMonitor: CoreProcessMonitor
 
     private let pollIntervalNanoseconds: UInt64
@@ -89,6 +91,7 @@ public actor WatchdogService {
     private let reloadCooldownSeconds: TimeInterval
     private let autoHealCooldownSeconds: TimeInterval
     private let coreProcessScanInterval: TimeInterval
+    private let dnsFallbackCacheInterval: TimeInterval = 5.0
     private let delayTimeoutMs: Int
     private let delayTestURLs: [String]
 
@@ -97,6 +100,9 @@ public actor WatchdogService {
     private var lastDelayProbeAt: Date?
     private var lastAutoHealAt: Date?
     private var lastCoreProcessScanAt: Date?
+    private var lastDNSFallbackReadAt: Date?
+    private var cachedDNSFallback: ClashDNSConfig?
+    private var consecutiveProxiesFetchFailures: Int = 0
     private var lastExternalCoreProcesses: [CoreProcessInfo] = []
     private var lastTUNInterfaces: [TUNInterfaceInspector.TUNInterfaceInfo] = []
 
@@ -119,6 +125,7 @@ public actor WatchdogService {
         settings: AppSettings = AppSettings(),
         clashClient: (any ClashAPIControlling)? = nil,
         tunInspector: @escaping TUNInspector = { TUNInterfaceInspector.activeClashTUNInterfaces() },
+        dnsConfigFallback: DNSConfigFallback? = nil,
         coreMonitor: CoreProcessMonitor = CoreProcessMonitor(),
         pollIntervalNanoseconds: UInt64 = WatchdogService.defaultPollIntervalNanoseconds,
         delayProbeInterval: TimeInterval = WatchdogService.defaultDelayProbeInterval,
@@ -135,6 +142,7 @@ public actor WatchdogService {
         self.settings = settings
         self.clashClient = clashClient
         self.tunInspector = tunInspector
+        self.dnsConfigFallback = dnsConfigFallback
         self.coreMonitor = coreMonitor
         self.pollIntervalNanoseconds = pollIntervalNanoseconds
         self.delayProbeInterval = delayProbeInterval
@@ -160,6 +168,10 @@ public actor WatchdogService {
     }
 
     public func updateSettings(_ newSettings: AppSettings) {
+        if self.settings.accessMode != newSettings.accessMode {
+            lastDNSFallbackReadAt = nil
+            cachedDNSFallback = nil
+        }
         self.settings = newSettings
         if !newSettings.masterEnabled && lineDownBlocked {
             lineDownBlocked = false
@@ -211,6 +223,7 @@ public actor WatchdogService {
     public func endConfigReload(now: Date = Date()) {
         isReloadingConfig = false
         reloadEndedAt = now
+        lastDNSFallbackReadAt = nil
     }
 
     public func isInReloadSuppressionWindow(now: Date = Date()) -> Bool {
@@ -300,8 +313,9 @@ public actor WatchdogService {
         let mode = config.mode ?? ""
         let tunConfigEnabled = config.tun?.enable ?? false
         let ipv6Enabled = config.ipv6 ?? false
-        let dnsRespectRules = config.dns?.respectRules ?? false
-        let dnsIPv6Enabled = config.dns?.ipv6 ?? false
+        let resolvedDNS = config.dns ?? readCachedDNSFallback(now: now)
+        let dnsRespectRules = resolvedDNS?.respectRules ?? false
+        let dnsIPv6Enabled = resolvedDNS?.ipv6 ?? false
         let findProcessMode = config.findProcessMode ?? ""
 
         // 4. 拉取 /rules、/providers/rules、/proxies 并校验规则与出站安全
@@ -344,15 +358,21 @@ public actor WatchdogService {
 
         do {
             let proxiesResp = try await client.getProxies()
+            consecutiveProxiesFetchFailures = 0
             outboundSafety = ClashRuleValidator.validateOutboundSafety(
                 outboundName: settings.wgOutboundName,
                 proxies: proxiesResp.proxies
             )
         } catch {
-            if settings.hasConfiguredOutbound {
-                outboundSafety = .missing(name: settings.wgOutboundName)
-            } else {
+            consecutiveProxiesFetchFailures += 1
+            if !settings.hasConfiguredOutbound {
                 outboundSafety = .notConfigured
+            } else if (inReloadSuppression || consecutiveProxiesFetchFailures < ProtectionEvaluator.coreDownFailureThreshold)
+                        && health.outboundSafety.isValid {
+                // 重载窗口或单次瞬时 /proxies 拉取失败时保留上次合规状态，避免误触发 lineDownBlocked 与大量 off_route 告警
+                outboundSafety = health.outboundSafety
+            } else {
+                outboundSafety = .missing(name: settings.wgOutboundName)
             }
         }
 
@@ -360,7 +380,8 @@ public actor WatchdogService {
         await updateLineDownBlockState(
             outboundSafety: outboundSafety,
             client: client,
-            tunActive: tunActive
+            tunActive: tunActive,
+            inReloadSuppression: inReloadSuppression
         )
 
         // 6. 延迟探测（对任意合规的独立代理叶子出站，且在重载窗口及结束后 6s 内完全抑制）
@@ -409,7 +430,7 @@ public actor WatchdogService {
         self.health = newHealth
 
         // 8. 边沿触发告警
-        await emitTransitionAlerts(for: newHealth)
+        await emitTransitionAlerts(for: newHealth, inReloadSuppression: inReloadSuppression)
 
         // 9. 自愈触发：VPN 已开但规则未生效或非 Rule 模式（限频防抖）
         if settings.masterEnabled
@@ -482,10 +503,23 @@ public actor WatchdogService {
         return health
     }
 
+    private func readCachedDNSFallback(now: Date) -> ClashDNSConfig? {
+        guard let dnsConfigFallback else { return nil }
+        if let lastRead = lastDNSFallbackReadAt,
+           now.timeIntervalSince(lastRead) < dnsFallbackCacheInterval {
+            return cachedDNSFallback
+        }
+        let fresh = dnsConfigFallback(settings.accessMode)
+        cachedDNSFallback = fresh
+        lastDNSFallbackReadAt = now
+        return fresh
+    }
+
     private func updateLineDownBlockState(
         outboundSafety: OutboundSafetyStatus,
         client: any ClashAPIControlling,
-        tunActive: Bool
+        tunActive: Bool,
+        inReloadSuppression: Bool
     ) async {
         guard settings.masterEnabled, !settings.blockAllManaged, settings.hasConfiguredOutbound else {
             if lineDownBlocked {
@@ -499,6 +533,10 @@ public actor WatchdogService {
 
         let shouldBlock = ProtectionEvaluator.shouldTriggerLineDownBlock(outboundSafety: outboundSafety)
         if shouldBlock {
+            // 重载抑制窗口内不新触发自动阻断，防止热重载瞬间引发误断网和 off_route 告警风暴
+            if inReloadSuppression && !lineDownBlocked {
+                return
+            }
             let reason = outboundSafety.summary
             let transitioned = !lineDownBlocked || lineDownReason != reason
             lineDownBlocked = true
@@ -541,7 +579,7 @@ public actor WatchdogService {
         return (nil, lastErrorDescription ?? "测速超时")
     }
 
-    private func emitTransitionAlerts(for status: HealthStatus) async {
+    private func emitTransitionAlerts(for status: HealthStatus, inReloadSuppression: Bool) async {
         if !status.tunInterfaceActive {
             await emitAlertOnce(.tunOff, detail: "未检测到活跃的 VPN TUN 网卡（tun.enable=\(status.tunConfigEnabled)）")
         } else {
@@ -549,10 +587,12 @@ public actor WatchdogService {
         }
 
         if status.tunInterfaceActive && (!status.rulesValid || !status.isRuleMode) {
-            let detail = status.ruleValidationIssues.isEmpty
-                ? "Clash 当前模式为 \(status.mode)"
-                : status.ruleValidationIssues.joined(separator: "；")
-            await emitAlertOnce(.ruleMissing, detail: detail)
+            if !inReloadSuppression {
+                let detail = status.ruleValidationIssues.isEmpty
+                    ? "Clash 当前模式为 \(status.mode)"
+                    : status.ruleValidationIssues.joined(separator: "；")
+                await emitAlertOnce(.ruleMissing, detail: detail)
+            }
         } else {
             activeAlertFlags.remove(.ruleMissing)
         }

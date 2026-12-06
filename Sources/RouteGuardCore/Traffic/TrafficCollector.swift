@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public struct TrafficPollingContext: Sendable {
     public var apps: [ManagedApp]
@@ -399,15 +400,30 @@ public actor TrafficCollector {
         return nil
     }
 
+    private struct DateFormatterBox: @unchecked Sendable {
+        let withFractional: ISO8601DateFormatter
+        let plain: ISO8601DateFormatter
+
+        init() {
+            let f1 = ISO8601DateFormatter()
+            f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            self.withFractional = f1
+
+            let f2 = ISO8601DateFormatter()
+            f2.formatOptions = [.withInternetDateTime]
+            self.plain = f2
+        }
+    }
+
+    private static let dateFormattersLock = OSAllocatedUnfairLock(initialState: DateFormatterBox())
+
     private static func parseStartDate(_ raw: String?) -> Date? {
         guard let raw, !raw.isEmpty else { return nil }
-        let withFrac = ISO8601DateFormatter()
-        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFrac.date(from: raw) {
-            return date
+        return dateFormattersLock.withLock { box in
+            if let date = box.withFractional.date(from: raw) {
+                return date
+            }
+            return box.plain.date(from: raw)
         }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: raw)
     }
 }

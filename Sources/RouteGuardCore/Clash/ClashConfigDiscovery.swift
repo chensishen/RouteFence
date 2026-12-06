@@ -223,6 +223,126 @@ public struct ClashConfigDiscovery: Sendable {
         }
     }
 
+    /// 当 Mihomo `/configs` 响应未携带 `dns` 对象时，回退读取本机客户端磁盘配置中的 DNS 关键项（`respect-rules`、`ipv6`）
+    public func readDNSConfig(for accessMode: AccessMode) -> ClashDNSConfig? {
+        switch accessMode {
+        case .flClashController:
+            let configURL = flClashDirectory.appendingPathComponent("config.yaml")
+            guard let content = try? String(contentsOf: configURL, encoding: .utf8) else {
+                return nil
+            }
+            return Self.parseDNSConfig(fromYAML: content, isFlatDNSConfig: false)
+
+        case .vergeController:
+            // Clash Verge 优先合并运行时 clash-verge.yaml 与独立 dns_config.yaml
+            let runtimeURL = clashVergeDirectory.appendingPathComponent("clash-verge.yaml")
+            let dnsFileURL = clashVergeDirectory.appendingPathComponent("dns_config.yaml")
+            let runtimeDNS = (try? String(contentsOf: runtimeURL, encoding: .utf8))
+                .flatMap { Self.parseDNSConfig(fromYAML: $0, isFlatDNSConfig: false) }
+            let flatDNS = (try? String(contentsOf: dnsFileURL, encoding: .utf8))
+                .flatMap { Self.parseDNSConfig(fromYAML: $0, isFlatDNSConfig: true) }
+
+            if runtimeDNS == nil && flatDNS == nil {
+                return nil
+            }
+            return ClashDNSConfig(
+                enable: runtimeDNS?.enable ?? flatDNS?.enable,
+                ipv6: runtimeDNS?.ipv6 ?? flatDNS?.ipv6,
+                respectRules: runtimeDNS?.respectRules ?? flatDNS?.respectRules
+            )
+
+        case .standaloneCore:
+            return nil
+        }
+    }
+
+    /// 从 YAML 文本解析 `dns` 节（或扁平 `dns_config.yaml`）中的 `enable` / `ipv6` / `respect-rules`
+    public static func parseDNSConfig(fromYAML yaml: String, isFlatDNSConfig: Bool = false) -> ClashDNSConfig? {
+        let lines = yaml.components(separatedBy: .newlines).map {
+            $0.hasSuffix("\r") ? String($0.dropLast()) : $0
+        }
+
+        var enable: Bool?
+        var ipv6: Bool?
+        var respectRules: Bool?
+
+        // 查找顶级 `dns:` 节
+        var dnsSectionStart: Int?
+        for (idx, line) in lines.enumerated() {
+            guard !line.isEmpty else { continue }
+            if let first = line.first, first == " " || first == "\t" || first == "#" || first == "-" {
+                continue
+            }
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = stripMatchingQuotes(line[..<colon].trimmingCharacters(in: .whitespaces))
+            if key == "dns" {
+                dnsSectionStart = idx
+                break
+            }
+        }
+
+        if let start = dnsSectionStart {
+            var childIndent: Int?
+            for idx in (start + 1)..<lines.count {
+                let line = lines[idx]
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                    continue
+                }
+                let indent = line.prefix(while: { $0 == " " || $0 == "\t" }).count
+                if indent == 0 {
+                    break
+                }
+                if childIndent == nil {
+                    childIndent = indent
+                }
+                guard indent == childIndent, !trimmed.hasPrefix("-") else { continue }
+                guard let colon = trimmed.firstIndex(of: ":") else { continue }
+                let key = stripMatchingQuotes(trimmed[..<colon].trimmingCharacters(in: .whitespaces))
+                let rawVal = String(trimmed[trimmed.index(after: colon)...])
+                if let boolVal = parseYAMLBool(rawVal) {
+                    switch key {
+                    case "enable": enable = boolVal
+                    case "ipv6": ipv6 = boolVal
+                    case "respect-rules": respectRules = boolVal
+                    default: break
+                    }
+                }
+            }
+        } else if isFlatDNSConfig {
+            for line in lines {
+                guard !line.isEmpty else { continue }
+                if let first = line.first, first == " " || first == "\t" || first == "#" || first == "-" {
+                    continue
+                }
+                guard let colon = line.firstIndex(of: ":") else { continue }
+                let key = stripMatchingQuotes(line[..<colon].trimmingCharacters(in: .whitespaces))
+                let rawVal = String(line[line.index(after: colon)...])
+                if let boolVal = parseYAMLBool(rawVal) {
+                    switch key {
+                    case "enable": enable = boolVal
+                    case "ipv6": ipv6 = boolVal
+                    case "respect-rules": respectRules = boolVal
+                    default: break
+                    }
+                }
+            }
+        }
+
+        if enable == nil && ipv6 == nil && respectRules == nil {
+            return nil
+        }
+        return ClashDNSConfig(enable: enable, ipv6: ipv6, respectRules: respectRules)
+    }
+
+    private static func parseYAMLBool(_ raw: String) -> Bool? {
+        switch parseYAMLScalarValue(raw).lowercased() {
+        case "true", "yes", "on": return true
+        case "false", "no", "off": return false
+        default: return nil
+        }
+    }
+
     // MARK: - YAML Parsing & Controller Normalization
 
     /// 从 YAML 顶层（0 缩进）提取指定标量键的值，处理单引号、双引号、无引号与行尾注释

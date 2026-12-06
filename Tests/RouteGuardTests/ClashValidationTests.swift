@@ -286,6 +286,82 @@ struct ClashValidationTests {
         #expect(!ClashRuleValidator.validateRuleOrder(rules: hijacked, wgOutboundName: "US-Oregon-WG", allowLAN: true).isValid)
     }
 
+    @Test("Regression: Accepts Mihomo /rules hyphenless type names (IPCIDR, IPCIDR6, RuleSet) preceding pinned fence rules")
+    func mihomoHyphenlessRuleTypesValidation() {
+        // Real Mihomo v1.19.x /rules response uses "IPCIDR", "IPCIDR6", "RuleSet" (without hyphens)
+        let mihomoLiveRules: [ClashRule] = [
+            ClashRule(type: "IPCIDR", payload: "35.212.194.50/32", proxy: "DIRECT"),
+            ClashRule(type: "IPCIDR", payload: "127.0.0.0/8", proxy: "DIRECT"),
+            ClashRule(type: "IPCIDR6", payload: "::1/128", proxy: "DIRECT"),
+            ClashRule(type: "RuleSet", payload: "managed-apps-block", proxy: "REJECT"),
+            ClashRule(type: "RuleSet", payload: "managed-apps", proxy: "US-Oregon-Reality"),
+            ClashRule(type: "Match", payload: "", proxy: "PROXY")
+        ]
+        let result = ClashRuleValidator.validateRuleOrder(
+            rules: mihomoLiveRules,
+            wgOutboundName: "US-Oregon-Reality",
+            allowLAN: false
+        )
+        #expect(result.isValid)
+        #expect(result.issues.isEmpty)
+        #expect(result.blockRuleIndex == 3)
+        #expect(result.managedRuleIndex == 4)
+
+        // allowLAN == true also accepts hyphenless IPCIDR private ranges and RuleSet private/LAN
+        let mihomoLANRules: [ClashRule] = [
+            ClashRule(type: "IPCIDR", payload: "35.212.194.50/32", proxy: "DIRECT"),
+            ClashRule(type: "IPCIDR", payload: "192.168.0.0/16", proxy: "DIRECT"),
+            ClashRule(type: "RuleSet", payload: "private-lan", proxy: "DIRECT"),
+            ClashRule(type: "RuleSet", payload: "managed-apps-block", proxy: "REJECT"),
+            ClashRule(type: "RuleSet", payload: "managed-apps", proxy: "US-Oregon-Reality")
+        ]
+        #expect(ClashRuleValidator.validateRuleOrder(rules: mihomoLANRules, wgOutboundName: "US-Oregon-Reality", allowLAN: true).isValid)
+        #expect(!ClashRuleValidator.validateRuleOrder(rules: mihomoLANRules, wgOutboundName: "US-Oregon-Reality", allowLAN: false).isValid)
+    }
+
+    @Test("Regression: ClashConfigDiscovery.readDNSConfig parses dns.respect-rules and dns.ipv6 from disk YAML when Mihomo /configs omits dns")
+    func dnsConfigDiskFallbackParsing() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("routeguard-dns-fallback-\(UUID().uuidString)", isDirectory: true)
+        let flDir = root.appendingPathComponent("flclash", isDirectory: true)
+        let vergeDir = root.appendingPathComponent("verge", isDirectory: true)
+        try FileManager.default.createDirectory(at: flDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vergeDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let flYAML = """
+        mode: rule
+        ipv6: false
+        dns:
+          enable: true
+          ipv6: false
+          respect-rules: true # enabled
+          nameserver:
+            - https://doh.pub/dns-query
+        tun:
+          enable: true
+        """
+        try flYAML.write(to: flDir.appendingPathComponent("config.yaml"), atomically: true, encoding: .utf8)
+
+        let vergeFlatDNS = """
+        enable: true
+        ipv6: false
+        respect-rules: true
+        """
+        try vergeFlatDNS.write(to: vergeDir.appendingPathComponent("dns_config.yaml"), atomically: true, encoding: .utf8)
+
+        let discovery = ClashConfigDiscovery(flClashDir: flDir, vergeDir: vergeDir)
+        let flDNS = try #require(discovery.readDNSConfig(for: .flClashController))
+        #expect(flDNS.enable == true)
+        #expect(flDNS.ipv6 == false)
+        #expect(flDNS.respectRules == true)
+
+        let vergeDNS = try #require(discovery.readDNSConfig(for: .vergeController))
+        #expect(vergeDNS.enable == true)
+        #expect(vergeDNS.ipv6 == false)
+        #expect(vergeDNS.respectRules == true)
+    }
+
     @Test("K5 v1.4 Outbound safety allows any concrete proxy leaf node and rejects strategy groups or built-in non-proxy outbounds")
     func k5OutboundSafetyValidation() {
         let proxies: [String: ClashProxyInfo] = [

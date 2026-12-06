@@ -382,7 +382,7 @@ public struct ClashVergeConfigPatcher: Sendable {
             const payloadUpper = parts[1].toUpperCase();
             const proxyUpper = parts[2].toUpperCase();
             if (proxyUpper !== "DIRECT") return false;
-            if (typeUpper === "IP-CIDR" || typeUpper === "IP-CIDR6") {
+            if (typeUpper === "IP-CIDR" || typeUpper === "IPCIDR" || typeUpper === "IP-CIDR6" || typeUpper === "IPCIDR6") {
               if (payloadUpper.endsWith("/32") || payloadUpper.endsWith("/128")) return true;
               if (payloadUpper.startsWith("127.") || payloadUpper === "::1/128") return true;
               if (rgAllowLAN && isPrivateCIDR(payloadUpper)) return true;
@@ -390,7 +390,7 @@ public struct ClashVergeConfigPatcher: Sendable {
             if (rgAllowLAN) {
               if (typeUpper === "GEOIP" && (payloadUpper === "LAN" || payloadUpper === "PRIVATE")) return true;
               if (typeUpper === "GEOSITE" && (payloadUpper === "LAN" || payloadUpper === "PRIVATE")) return true;
-              if (typeUpper === "RULE-SET" && (payloadUpper.includes("LAN") || payloadUpper.includes("PRIVATE"))) return true;
+              if ((typeUpper === "RULE-SET" || typeUpper === "RULESET") && (payloadUpper.includes("LAN") || payloadUpper.includes("PRIVATE"))) return true;
             }
             return false;
           };

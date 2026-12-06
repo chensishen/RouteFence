@@ -1,0 +1,578 @@
+import Foundation
+
+/// 实时 VPN 与围栏链路状态快照（供 UI 500ms 同步与 Guardian 对账）
+public struct LiveVPNStatus: Equatable, Sendable {
+    public var coreReachable: Bool
+    public var tunConfigEnabled: Bool
+    public var tunInterfaceActive: Bool
+    public var tunInterfaces: [TUNInterfaceInspector.TUNInterfaceInfo]
+    public var isRuleMode: Bool
+    public var rulesValid: Bool
+    public var outboundSafety: OutboundSafetyStatus
+    public var consecutiveCoreFailures: Int
+    public var lineDownBlocked: Bool
+    public var lineDownReason: String?
+    public var externalCoreProcesses: [CoreProcessInfo]
+    public var checkedAt: Date
+
+    public init(
+        coreReachable: Bool = false,
+        tunConfigEnabled: Bool = false,
+        tunInterfaceActive: Bool = false,
+        tunInterfaces: [TUNInterfaceInspector.TUNInterfaceInfo] = [],
+        isRuleMode: Bool = false,
+        rulesValid: Bool = false,
+        outboundSafety: OutboundSafetyStatus = .notConfigured,
+        consecutiveCoreFailures: Int = 0,
+        lineDownBlocked: Bool = false,
+        lineDownReason: String? = nil,
+        externalCoreProcesses: [CoreProcessInfo] = [],
+        checkedAt: Date = Date()
+    ) {
+        self.coreReachable = coreReachable
+        self.tunConfigEnabled = tunConfigEnabled
+        self.tunInterfaceActive = tunInterfaceActive
+        self.tunInterfaces = tunInterfaces
+        self.isRuleMode = isRuleMode
+        self.rulesValid = rulesValid
+        self.outboundSafety = outboundSafety
+        self.consecutiveCoreFailures = consecutiveCoreFailures
+        self.lineDownBlocked = lineDownBlocked
+        self.lineDownReason = lineDownReason
+        self.externalCoreProcesses = externalCoreProcesses
+        self.checkedAt = checkedAt
+    }
+
+    public var isVPNActive: Bool {
+        coreReachable && tunInterfaceActive
+    }
+
+    public var isFullyHealthy: Bool {
+        coreReachable && tunInterfaceActive && isRuleMode && rulesValid && outboundSafety.isValid
+    }
+}
+
+/// 线路健康看门狗服务（actor，Swift 6 并发安全）
+/// - R5：重启自动恢复武装（`effectiveArmed = armed || settings.hasConfiguredOutbound`）
+/// - R6：500ms 同步、结合真实内核 `utun` 检测、6 秒重载冷却防误报、纯 WG 叶子测速超时不断线
+/// - K5：非 WireGuard 叶子或策略组出站立即触发 `lineDownBlocked` 并关闭存量连接，恢复合规节点后自动解除
+public actor WatchdogService {
+    public typealias TUNInspector = @Sendable () -> [TUNInterfaceInspector.TUNInterfaceInfo]
+    public typealias HealthUpdateHandler = @Sendable (HealthStatus, LiveVPNStatus) async -> Void
+    public typealias BlockStateChangeHandler = @Sendable (_ lineDownBlocked: Bool, _ reason: String?) async -> Void
+    public typealias AutoHealHandler = @Sendable (_ reasons: [String]) async -> Void
+    public typealias AlertHandler = @Sendable (AlertType, String) async -> Void
+
+    public static let defaultPollIntervalNanoseconds: UInt64 = 500_000_000 // 500ms
+    public static let defaultDelayProbeInterval: TimeInterval = 15.0
+    public static let defaultReloadCooldownSeconds: TimeInterval = 6.0
+    public static let defaultAutoHealCooldownSeconds: TimeInterval = 15.0
+    public static let defaultDelayTimeoutMs: Int = 5000
+    public static let defaultDelayTestURLs: [String] = [
+        "https://www.gstatic.com/generate_204",
+        "http://cp.cloudflare.com/generate_204"
+    ]
+
+    public private(set) var armed: Bool = false
+    public private(set) var settings: AppSettings
+    public private(set) var health: HealthStatus = HealthStatus()
+    public private(set) var consecutiveCoreFailures: Int = 0
+    public private(set) var lineDownBlocked: Bool = false
+    public private(set) var lineDownReason: String?
+
+    private var clashClient: (any ClashAPIControlling)?
+    private let tunInspector: TUNInspector
+    private let coreMonitor: CoreProcessMonitor
+
+    private let pollIntervalNanoseconds: UInt64
+    private let delayProbeInterval: TimeInterval
+    private let reloadCooldownSeconds: TimeInterval
+    private let autoHealCooldownSeconds: TimeInterval
+    private let coreProcessScanInterval: TimeInterval
+    private let delayTimeoutMs: Int
+    private let delayTestURLs: [String]
+
+    private var isReloadingConfig: Bool = false
+    private var reloadEndedAt: Date?
+    private var lastDelayProbeAt: Date?
+    private var lastAutoHealAt: Date?
+    private var lastCoreProcessScanAt: Date?
+    private var lastExternalCoreProcesses: [CoreProcessInfo] = []
+    private var lastTUNInterfaces: [TUNInterfaceInspector.TUNInterfaceInfo] = []
+
+    private var pollingTask: Task<Void, Never>?
+
+    // 状态边沿追踪，避免 500ms 轮询重复刷屏告警
+    private var activeAlertFlags: Set<AlertType> = []
+
+    private var onHealthUpdated: HealthUpdateHandler?
+    private var onBlockStateChanged: BlockStateChangeHandler?
+    private var onAutoHealNeeded: AutoHealHandler?
+    private var onAlert: AlertHandler?
+
+    /// R5：重开 `RouteGuard.app` 时若已配置专属出站，则自动处于武装监控态，不因内存 `armed` 复位而丢失看门狗
+    public var effectiveArmed: Bool {
+        armed || settings.hasConfiguredOutbound
+    }
+
+    public init(
+        settings: AppSettings = AppSettings(),
+        clashClient: (any ClashAPIControlling)? = nil,
+        tunInspector: @escaping TUNInspector = { TUNInterfaceInspector.activeClashTUNInterfaces() },
+        coreMonitor: CoreProcessMonitor = CoreProcessMonitor(),
+        pollIntervalNanoseconds: UInt64 = WatchdogService.defaultPollIntervalNanoseconds,
+        delayProbeInterval: TimeInterval = WatchdogService.defaultDelayProbeInterval,
+        reloadCooldownSeconds: TimeInterval = WatchdogService.defaultReloadCooldownSeconds,
+        autoHealCooldownSeconds: TimeInterval = WatchdogService.defaultAutoHealCooldownSeconds,
+        coreProcessScanInterval: TimeInterval = 2.0,
+        delayTimeoutMs: Int = WatchdogService.defaultDelayTimeoutMs,
+        delayTestURLs: [String] = WatchdogService.defaultDelayTestURLs,
+        onHealthUpdated: HealthUpdateHandler? = nil,
+        onBlockStateChanged: BlockStateChangeHandler? = nil,
+        onAutoHealNeeded: AutoHealHandler? = nil,
+        onAlert: AlertHandler? = nil
+    ) {
+        self.settings = settings
+        self.clashClient = clashClient
+        self.tunInspector = tunInspector
+        self.coreMonitor = coreMonitor
+        self.pollIntervalNanoseconds = pollIntervalNanoseconds
+        self.delayProbeInterval = delayProbeInterval
+        self.reloadCooldownSeconds = reloadCooldownSeconds
+        self.autoHealCooldownSeconds = autoHealCooldownSeconds
+        self.coreProcessScanInterval = coreProcessScanInterval
+        self.delayTimeoutMs = delayTimeoutMs
+        self.delayTestURLs = delayTestURLs.isEmpty ? Self.defaultDelayTestURLs : delayTestURLs
+        self.onHealthUpdated = onHealthUpdated
+        self.onBlockStateChanged = onBlockStateChanged
+        self.onAutoHealNeeded = onAutoHealNeeded
+        self.onAlert = onAlert
+    }
+
+    // MARK: - Lifecycle & Configuration
+
+    public func arm() {
+        armed = true
+    }
+
+    public func disarm() {
+        armed = false
+    }
+
+    public func updateSettings(_ newSettings: AppSettings) {
+        self.settings = newSettings
+        if !newSettings.masterEnabled && lineDownBlocked {
+            lineDownBlocked = false
+            lineDownReason = nil
+        }
+    }
+
+    public func updateClient(_ newClient: (any ClashAPIControlling)?) {
+        self.clashClient = newClient
+    }
+
+    public func setHandlers(
+        onHealthUpdated: HealthUpdateHandler? = nil,
+        onBlockStateChanged: BlockStateChangeHandler? = nil,
+        onAutoHealNeeded: AutoHealHandler? = nil,
+        onAlert: AlertHandler? = nil
+    ) {
+        if let onHealthUpdated { self.onHealthUpdated = onHealthUpdated }
+        if let onBlockStateChanged { self.onBlockStateChanged = onBlockStateChanged }
+        if let onAutoHealNeeded { self.onAutoHealNeeded = onAutoHealNeeded }
+        if let onAlert { self.onAlert = onAlert }
+    }
+
+    public func start() {
+        guard pollingTask == nil else { return }
+        let interval = pollIntervalNanoseconds
+        pollingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                _ = await self.pollOnce()
+                try? await Task.sleep(nanoseconds: interval)
+            }
+        }
+    }
+
+    public func stop() {
+        pollingTask?.cancel()
+        pollingTask = nil
+    }
+
+    // MARK: - Reload Window Suppression (R6: 6s cooldown)
+
+    public func beginConfigReload(now: Date = Date()) {
+        isReloadingConfig = true
+        reloadEndedAt = nil
+        _ = now
+    }
+
+    public func endConfigReload(now: Date = Date()) {
+        isReloadingConfig = false
+        reloadEndedAt = now
+    }
+
+    public func isInReloadSuppressionWindow(now: Date = Date()) -> Bool {
+        if isReloadingConfig {
+            return true
+        }
+        guard let endedAt = reloadEndedAt else {
+            return false
+        }
+        let elapsed = now.timeIntervalSince(endedAt)
+        return elapsed < reloadCooldownSeconds
+    }
+
+    // MARK: - Live Status Snapshot
+
+    public func liveVPNStatus() -> LiveVPNStatus {
+        LiveVPNStatus(
+            coreReachable: health.coreReachable,
+            tunConfigEnabled: health.tunConfigEnabled,
+            tunInterfaceActive: health.tunInterfaceActive,
+            tunInterfaces: lastTUNInterfaces,
+            isRuleMode: health.isRuleMode,
+            rulesValid: health.rulesValid,
+            outboundSafety: health.outboundSafety,
+            consecutiveCoreFailures: consecutiveCoreFailures,
+            lineDownBlocked: lineDownBlocked,
+            lineDownReason: lineDownReason,
+            externalCoreProcesses: lastExternalCoreProcesses,
+            checkedAt: health.checkedAt
+        )
+    }
+
+    // MARK: - Single Poll Execution
+
+    @discardableResult
+    public func pollOnce(now: Date = Date(), forceDelayProbe: Bool = false) async -> HealthStatus {
+        // 1. 始终从内核真实探测 utun 接口，绝不轻信 Clash /configs 的 tun.enable
+        let activeTUNs = tunInspector()
+        lastTUNInterfaces = activeTUNs
+        let tunActive = !activeTUNs.isEmpty
+        let tunAddresses = activeTUNs.flatMap(\.addresses)
+
+        // 2. 周期刷新外部 Clash 内核进程快照
+        if lastCoreProcessScanAt == nil || now.timeIntervalSince(lastCoreProcessScanAt!) >= coreProcessScanInterval {
+            lastExternalCoreProcesses = coreMonitor.detectCoreProcesses(includeEmbedded: false)
+            lastCoreProcessScanAt = now
+        }
+
+        // 未武装且未配置专属出站时，仅更新被动 TUN 状态，不触发阻断或告警
+        guard effectiveArmed else {
+            health.tunInterfaceActive = tunActive
+            health.tunAddresses = tunAddresses
+            health.checkedAt = now
+            let snapshot = liveVPNStatus()
+            await onHealthUpdated?(health, snapshot)
+            return health
+        }
+
+        let inReloadSuppression = isInReloadSuppressionWindow(now: now)
+
+        // 3. 探测 Clash 控制口 /configs
+        guard let client = clashClient else {
+            return await handleCoreUnreachable(
+                tunActive: tunActive,
+                tunAddresses: tunAddresses,
+                inReloadSuppression: inReloadSuppression,
+                now: now
+            )
+        }
+
+        let config: ClashConfig
+        do {
+            config = try await client.getConfig()
+        } catch {
+            return await handleCoreUnreachable(
+                tunActive: tunActive,
+                tunAddresses: tunAddresses,
+                inReloadSuppression: inReloadSuppression,
+                now: now
+            )
+        }
+
+        // 控制口恢复可达
+        consecutiveCoreFailures = 0
+        activeAlertFlags.remove(.coreDown)
+
+        let mode = config.mode ?? ""
+        let tunConfigEnabled = config.tun?.enable ?? false
+        let ipv6Enabled = config.ipv6 ?? false
+        let dnsRespectRules = config.dns?.respectRules ?? false
+        let dnsIPv6Enabled = config.dns?.ipv6 ?? false
+        let findProcessMode = config.findProcessMode ?? ""
+
+        // 4. 拉取 /rules、/providers/rules、/proxies 并校验规则与出站安全
+        var rulesValid = true
+        var ruleIssues: [String] = []
+        var outboundSafety: OutboundSafetyStatus = settings.hasConfiguredOutbound ? .missing(name: settings.wgOutboundName) : .notConfigured
+
+        do {
+            let rulesResp = try await client.getRules()
+            let orderResult = ClashRuleValidator.validateRuleOrder(
+                rules: rulesResp.rules,
+                blockProviderName: settings.blockRuleProviderName,
+                managedProviderName: settings.ruleProviderName,
+                wgOutboundName: settings.wgOutboundName,
+                allowLAN: settings.allowLAN
+            )
+            if !orderResult.isValid {
+                rulesValid = false
+                ruleIssues.append(contentsOf: orderResult.issues)
+            }
+        } catch {
+            rulesValid = false
+            ruleIssues.append("读取 Clash 规则列表失败：\(error.localizedDescription)")
+        }
+
+        do {
+            let providersResp = try await client.getRuleProviders()
+            if providersResp.providers[settings.blockRuleProviderName] == nil {
+                rulesValid = false
+                ruleIssues.append("缺少阻断规则集 provider：\(settings.blockRuleProviderName)")
+            }
+            if providersResp.providers[settings.ruleProviderName] == nil {
+                rulesValid = false
+                ruleIssues.append("缺少围栏规则集 provider：\(settings.ruleProviderName)")
+            }
+        } catch {
+            rulesValid = false
+            ruleIssues.append("读取 Clash 规则集 provider 失败：\(error.localizedDescription)")
+        }
+
+        do {
+            let proxiesResp = try await client.getProxies()
+            outboundSafety = ClashRuleValidator.validateOutboundSafety(
+                outboundName: settings.wgOutboundName,
+                proxies: proxiesResp.proxies
+            )
+        } catch {
+            if settings.hasConfiguredOutbound {
+                outboundSafety = .missing(name: settings.wgOutboundName)
+            } else {
+                outboundSafety = .notConfigured
+            }
+        }
+
+        // 5. K5 出站合规与自动断网/恢复状态机
+        await updateLineDownBlockState(
+            outboundSafety: outboundSafety,
+            client: client,
+            tunActive: tunActive
+        )
+
+        // 6. 延迟探测（仅对合规 WireGuard 叶子出站，且在重载窗口及结束后 6s 内完全抑制）
+        var outboundDelayMs = health.outboundDelayMs
+        var outboundDelayError = health.outboundDelayError
+
+        if outboundSafety == .validWireGuardLeaf && settings.hasConfiguredOutbound {
+            if !inReloadSuppression {
+                let shouldProbe = forceDelayProbe
+                    || lastDelayProbeAt == nil
+                    || now.timeIntervalSince(lastDelayProbeAt!) >= delayProbeInterval
+                if shouldProbe {
+                    lastDelayProbeAt = now
+                    let probeResult = await probeOutboundDelay(
+                        outboundName: settings.wgOutboundName,
+                        client: client
+                    )
+                    outboundDelayMs = probeResult.delayMs
+                    outboundDelayError = probeResult.error
+                    // 严格遵循 R6 / K5：纯 WireGuard 叶子节点测速超时仅记录告警，绝不设置 lineDownBlocked
+                }
+            }
+        } else {
+            outboundDelayMs = nil
+            outboundDelayError = nil
+        }
+
+        // 7. 组装全新值类型 HealthStatus 快照
+        let newHealth = HealthStatus(
+            coreReachable: true,
+            tunConfigEnabled: tunConfigEnabled,
+            tunInterfaceActive: tunActive,
+            tunAddresses: tunAddresses,
+            mode: mode,
+            rulesValid: rulesValid,
+            ruleValidationIssues: ruleIssues,
+            ipv6Enabled: ipv6Enabled,
+            dnsRespectRules: dnsRespectRules,
+            dnsIPv6Enabled: dnsIPv6Enabled,
+            findProcessMode: findProcessMode,
+            outboundSafety: outboundSafety,
+            outboundDelayMs: outboundDelayMs,
+            outboundDelayError: outboundDelayError,
+            checkedAt: now
+        )
+        self.health = newHealth
+
+        // 8. 边沿触发告警
+        await emitTransitionAlerts(for: newHealth)
+
+        // 9. 自愈触发：VPN 已开但规则未生效或非 Rule 模式（限频防抖）
+        if settings.masterEnabled
+            && newHealth.coreReachable
+            && newHealth.tunInterfaceActive
+            && (!newHealth.rulesValid || !newHealth.isRuleMode)
+            && !inReloadSuppression {
+            let canTriggerHeal = lastAutoHealAt == nil
+                || now.timeIntervalSince(lastAutoHealAt!) >= autoHealCooldownSeconds
+            if canTriggerHeal {
+                lastAutoHealAt = now
+                var healReasons: [String] = []
+                if !newHealth.isRuleMode {
+                    healReasons.append("Clash 当前模式为 \(newHealth.mode.isEmpty ? "未知" : newHealth.mode)（非 Rule 模式）")
+                }
+                if !newHealth.rulesValid {
+                    healReasons.append(contentsOf: newHealth.ruleValidationIssues)
+                }
+                await onAutoHealNeeded?(healReasons)
+            }
+        }
+
+        let snapshot = liveVPNStatus()
+        await onHealthUpdated?(newHealth, snapshot)
+        return newHealth
+    }
+
+    // MARK: - Internal Helpers
+
+    private func handleCoreUnreachable(
+        tunActive: Bool,
+        tunAddresses: [String],
+        inReloadSuppression: Bool,
+        now: Date
+    ) async -> HealthStatus {
+        if !inReloadSuppression {
+            consecutiveCoreFailures += 1
+        }
+
+        if consecutiveCoreFailures >= ProtectionEvaluator.coreDownFailureThreshold {
+            let downHealth = HealthStatus(
+                coreReachable: false,
+                tunConfigEnabled: false,
+                tunInterfaceActive: tunActive,
+                tunAddresses: tunAddresses,
+                mode: "",
+                rulesValid: false,
+                ruleValidationIssues: ["Clash 内核不可达"],
+                ipv6Enabled: false,
+                dnsRespectRules: false,
+                dnsIPv6Enabled: false,
+                findProcessMode: "",
+                outboundSafety: settings.hasConfiguredOutbound ? .missing(name: settings.wgOutboundName) : .notConfigured,
+                outboundDelayMs: nil,
+                outboundDelayError: nil,
+                checkedAt: now
+            )
+            self.health = downHealth
+            await emitAlertOnce(.coreDown, detail: "Clash 控制口连续 \(consecutiveCoreFailures) 次探测失败")
+        } else {
+            // 尚未达到连续 2 次失败阈值（或处于重载抑制窗口）：保留先前的模式/规则状态，仅同步实时内核 utun 状态
+            health.coreReachable = false
+            health.tunInterfaceActive = tunActive
+            health.tunAddresses = tunAddresses
+            health.checkedAt = now
+        }
+
+        let snapshot = liveVPNStatus()
+        await onHealthUpdated?(health, snapshot)
+        return health
+    }
+
+    private func updateLineDownBlockState(
+        outboundSafety: OutboundSafetyStatus,
+        client: any ClashAPIControlling,
+        tunActive: Bool
+    ) async {
+        guard settings.masterEnabled, !settings.blockAllManaged, settings.hasConfiguredOutbound else {
+            if lineDownBlocked {
+                lineDownBlocked = false
+                lineDownReason = nil
+                await onBlockStateChanged?(false, nil)
+            }
+            activeAlertFlags.remove(.outboundFallback)
+            return
+        }
+
+        let shouldBlock = ProtectionEvaluator.shouldTriggerLineDownBlock(outboundSafety: outboundSafety)
+        if shouldBlock {
+            let reason = outboundSafety.summary
+            let transitioned = !lineDownBlocked || lineDownReason != reason
+            lineDownBlocked = true
+            lineDownReason = reason
+
+            if transitioned {
+                await emitAlertOnce(.outboundFallback, detail: reason)
+                if tunActive {
+                    try? await client.closeAllConnections()
+                }
+                await onBlockStateChanged?(true, reason)
+            }
+        } else {
+            activeAlertFlags.remove(.outboundFallback)
+            if lineDownBlocked {
+                lineDownBlocked = false
+                lineDownReason = nil
+                await onBlockStateChanged?(false, nil)
+            }
+        }
+    }
+
+    private func probeOutboundDelay(
+        outboundName: String,
+        client: any ClashAPIControlling
+    ) async -> (delayMs: Int?, error: String?) {
+        var lastErrorDescription: String?
+        for testURL in delayTestURLs {
+            do {
+                let delay = try await client.measureProxyDelay(
+                    name: outboundName,
+                    testURL: testURL,
+                    timeoutMs: delayTimeoutMs
+                )
+                return (delay, nil)
+            } catch {
+                lastErrorDescription = error.localizedDescription
+            }
+        }
+        return (nil, lastErrorDescription ?? "测速超时")
+    }
+
+    private func emitTransitionAlerts(for status: HealthStatus) async {
+        if !status.tunInterfaceActive {
+            await emitAlertOnce(.tunOff, detail: "未检测到活跃的 VPN TUN 网卡（tun.enable=\(status.tunConfigEnabled)）")
+        } else {
+            activeAlertFlags.remove(.tunOff)
+        }
+
+        if status.tunInterfaceActive && (!status.rulesValid || !status.isRuleMode) {
+            let detail = status.ruleValidationIssues.isEmpty
+                ? "Clash 当前模式为 \(status.mode)"
+                : status.ruleValidationIssues.joined(separator: "；")
+            await emitAlertOnce(.ruleMissing, detail: detail)
+        } else {
+            activeAlertFlags.remove(.ruleMissing)
+        }
+
+        if status.ipv6Enabled || status.dnsIPv6Enabled {
+            await emitAlertOnce(.ipv6Enabled, detail: "Clash 或 DNS 仍启用 IPv6，存在泄漏风险")
+        } else {
+            activeAlertFlags.remove(.ipv6Enabled)
+        }
+
+        if !status.dnsRespectRules {
+            await emitAlertOnce(.dnsLeakRisk, detail: "Clash DNS 未启用 respect-rules")
+        } else {
+            activeAlertFlags.remove(.dnsLeakRisk)
+        }
+    }
+
+    private func emitAlertOnce(_ type: AlertType, detail: String) async {
+        guard !activeAlertFlags.contains(type) else { return }
+        activeAlertFlags.insert(type)
+        await onAlert?(type, detail)
+    }
+}

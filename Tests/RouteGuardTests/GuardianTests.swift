@@ -599,6 +599,48 @@ struct GuardianTests {
         }
     }
 
+    @Test("GuardianRouteTable covers Chrome client-exit leak IP 142.251.170.188 and excludes hot-standby guardian TUN IPs from Clash TUN inspection")
+    func routeTableCoversChromeLeakAndExcludesHotStandbyGuardianTUN() {
+        func cidrMatches(_ cidr: String, ip: UInt32) -> Bool {
+            let parts = cidr.split(separator: "/")
+            guard parts.count == 2, let prefix = Int(parts[1]) else { return false }
+            let networkIP = ipv4ToUInt32(String(parts[0]))
+            let mask: UInt32 = prefix == 32 ? 0xFFFF_FFFF : (~UInt32(0) << (32 - prefix))
+            let start = networkIP & mask
+            let end = start | ~mask
+            return ip >= start && ip <= end
+        }
+
+        // 1. Live Chrome bypass / client-exit leak IPs (including 00:19:11 leak 142.251.170.188)
+        let observedChromeLeakIPs = [
+            "142.251.170.188",
+            "142.250.157.188",
+            "74.125.203.188"
+        ]
+        for ipString in observedChromeLeakIPs {
+            let ipVal = ipv4ToUInt32(ipString)
+            let matches = GuardianRouteTable.ipv4OverrideCIDRs.filter { cidrMatches($0, ip: ipVal) }
+            #expect(matches.count == 1, "Expected \(ipString) to be covered by exactly 1 override CIDR")
+        }
+
+        // 2. Hot-standby guardian TUN addresses must be strictly excluded so TUNInterfaceInspector never mistakes guardian utun for Clash TUN
+        #expect(GuardianRouteTable.guardianSelfTUNIPs.contains("198.20.0.1"))
+        #expect(GuardianRouteTable.guardianSelfTUNIPs.contains("fdfe:dcba:9877::1"))
+        #expect(GuardianRouteTable.guardianSelfTUNIPs.contains(GuardianRouteTable.guardianTUNIPv4Address))
+        #expect(GuardianRouteTable.guardianSelfTUNIPs.contains(GuardianRouteTable.guardianTUNIPv6Address))
+
+        let inspectedIPs = TUNInterfaceInspector.activeTUNLocalIPs(
+            configuredAddresses: [
+                GuardianRouteTable.guardianTUNIPv4CIDR,
+                GuardianRouteTable.guardianTUNIPv6CIDR,
+                "198.18.0.1/30"
+            ]
+        )
+        #expect(!inspectedIPs.contains("198.20.0.1"))
+        #expect(!inspectedIPs.contains("fdfe:dcba:9877::1"))
+        #expect(inspectedIPs.contains("198.18.0.1"))
+    }
+
     private func ipv4ToUInt32(_ ip: String) -> UInt32 {
         let octets = ip.split(separator: ".").compactMap { UInt32($0) }
         precondition(octets.count == 4, "Invalid IPv4: \(ip)")

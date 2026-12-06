@@ -338,4 +338,207 @@ struct ClashVergePersistenceTests {
             "MATCH,PROXY"
         ])
     }
+
+    @Test("Regression: Preserves Clash Verge serde_yaml indentless sequences in dns_config.yaml and clash-verge.yaml and self-heals corrupted indentation")
+    func serdeYAMLIndentlessSequencesAndSelfHeal() throws {
+        let patcher = ClashVergeConfigPatcher()
+        let app = ManagedApp(name: "Chrome", bundleID: "com.google.Chrome", bundlePath: "/Applications/Google Chrome.app")
+        let ruleSets = RuleGenerator.generate(apps: [app], masterEnabled: true, blockAllManaged: false)
+
+        // 1. Real Clash Verge Rev 2.5.x serde_yaml format (indentless sequences under dns & rules)
+        let realVergeDNS = """
+        dns:
+          enable: true
+          ipv6: true
+          proxy-server-nameserver:
+          - https://doh.pub/dns-query
+          - https://dns.alidns.com/dns-query
+          - tls://223.5.5.5
+          respect-rules: false
+        """
+        let patchedDNS = patcher.patchDNSConfigYAML(realVergeDNS)
+        #expect(patchedDNS == patcher.patchDNSConfigYAML(patchedDNS))
+        #expect(patchedDNS.contains("  ipv6: false"))
+        #expect(patchedDNS.contains("  respect-rules: true"))
+        // Must NOT inject duplicate 4-space defaults above existing 2-space indentless items
+        #expect(!patchedDNS.contains("    - 223.5.5.5"))
+        #expect(patchedDNS.contains("  - https://doh.pub/dns-query"))
+
+        let realVergeRuntime = """
+        mode: rule
+        tun:
+          enable: true
+          stack: gvisor
+        dns:
+          enable: true
+          ipv6: false
+          proxy-server-nameserver:
+          - 223.5.5.5
+          - 119.29.29.29
+        proxies:
+        - name: US-Oregon-WG
+          type: wireguard
+        rules:
+        - IP-CIDR,35.212.194.50/32,DIRECT,no-resolve
+        - RULE-SET,private,DIRECT
+        - MATCH,PROXY
+        """
+        let patchedRuntime = try patcher.patchRuntimeConfigYAML(
+            realVergeRuntime,
+            ruleSets: ruleSets,
+            wgOutboundName: "US-Oregon-WG",
+            allowLAN: false,
+            currentTUNEnabled: nil
+        )
+        #expect(patchedRuntime == (try patcher.patchRuntimeConfigYAML(
+            patchedRuntime,
+            ruleSets: ruleSets,
+            wgOutboundName: "US-Oregon-WG",
+            allowLAN: false,
+            currentTUNEnabled: nil
+        )))
+        // Preserves existing tun.enable=true when currentTUNEnabled is nil (offline sync)
+        #expect(patchedRuntime.contains("  enable: true"))
+        // Preserves 2-space indentless proxy-server-nameserver without injecting 4-space defaults
+        #expect(!patchedRuntime.contains("    - 223.5.5.5"))
+        #expect(patchedRuntime.contains("  - 119.29.29.29"))
+        // Aligns rules to 0-space indentation matching existing serde_yaml rules
+        let runtimeLines = patchedRuntime.components(separatedBy: "\n")
+        #expect(runtimeLines.contains("- IP-CIDR,35.212.194.50/32,DIRECT,no-resolve"))
+        #expect(runtimeLines.contains("- RULE-SET,managed-apps-block,REJECT"))
+        #expect(runtimeLines.contains("- RULE-SET,managed-apps,US-Oregon-WG"))
+        #expect(!runtimeLines.contains("  - RULE-SET,managed-apps-block,REJECT"))
+
+        // 2. Self-heal previously corrupted mixed-indent YAML files
+        let corruptedDNS = """
+        dns:
+          enable: true
+          ipv6: false
+          proxy-server-nameserver:
+            - 223.5.5.5
+            - 1.1.1.1
+          - 223.5.5.5
+          - https://doh.pub/dns-query
+          respect-rules: true
+        """
+        let healedDNS = patcher.patchDNSConfigYAML(corruptedDNS)
+        #expect(!healedDNS.contains("    - 223.5.5.5"))
+        let healedDNSLines = healedDNS.components(separatedBy: "\n")
+        #expect(healedDNSLines.filter { $0.contains("223.5.5.5") }.count == 1)
+        #expect(healedDNSLines.contains("  - 223.5.5.5"))
+        #expect(healedDNSLines.contains("  - 1.1.1.1"))
+        #expect(healedDNSLines.contains("  - https://doh.pub/dns-query"))
+
+        let corruptedRuntime = """
+        mode: rule
+        proxies:
+        - name: US-Oregon-WG
+          type: wireguard
+        rules:
+        - IP-CIDR,35.212.194.50/32,DIRECT,no-resolve
+          - RULE-SET,managed-apps-block,REJECT
+          - RULE-SET,managed-apps,US-Oregon-WG
+        - MATCH,PROXY
+        """
+        let healedRuntime = try patcher.patchRuntimeConfigYAML(
+            corruptedRuntime,
+            ruleSets: ruleSets,
+            wgOutboundName: "US-Oregon-WG",
+            allowLAN: false,
+            currentTUNEnabled: true
+        )
+        let healedRuntimeLines = healedRuntime.components(separatedBy: "\n")
+        #expect(healedRuntimeLines.contains("- RULE-SET,managed-apps-block,REJECT"))
+        #expect(healedRuntimeLines.contains("- RULE-SET,managed-apps,US-Oregon-WG"))
+        #expect(!healedRuntimeLines.contains("  - RULE-SET,managed-apps-block,REJECT"))
+    }
+
+    @Test("Regression: Script.js and clash-verge.yaml fail-closed to REJECT when switching to a profile lacking configured outbound")
+    func missingOutboundFallsBackFailClosedToReject() throws {
+        let patcher = ClashVergeConfigPatcher()
+        let app = ManagedApp(name: "Chrome", bundleID: "com.google.Chrome", bundlePath: "/Applications/Google Chrome.app")
+        let ruleSets = RuleGenerator.generate(apps: [app], masterEnabled: true, blockAllManaged: false)
+
+        // 1. Script.js in JavaScriptCore: profile with different proxy must NOT emit missing outbound (avoids verge-mihomo -t failure)
+        let patchedJS = try patcher.patchScriptJS(
+            "",
+            ruleSets: ruleSets,
+            wgOutboundName: "US-Oregon-WG",
+            allowLAN: false
+        )
+
+        guard let ctx = JSContext() else {
+            Issue.record("Failed to create JSContext")
+            return
+        }
+        var jsException: String?
+        ctx.exceptionHandler = { _, exc in
+            jsException = exc?.toString()
+        }
+        ctx.evaluateScript(patchedJS)
+        #expect(jsException == nil, "JS eval error: \(jsException ?? "")")
+
+        // Profile WITHOUT US-Oregon-WG (e.g. AWS-EU-North-WG) -> fail-closed to REJECT
+        let missingProfileRunner = """
+        JSON.stringify(main({
+          proxies: [{ name: "AWS-EU-North-WG", type: "wireguard" }],
+          "proxy-groups": [{ name: "Proxy", type: "select", proxies: ["AWS-EU-North-WG", "DIRECT"] }],
+          rules: ["MATCH,Proxy"]
+        }, "aws-eu"))
+        """
+        let missingOut = ctx.evaluateScript(missingProfileRunner)?.toString() ?? ""
+        #expect(jsException == nil)
+        let missingObj = try #require(JSONSerialization.jsonObject(with: Data(missingOut.utf8)) as? [String: Any])
+        let missingRules = try #require(missingObj["rules"] as? [String])
+        #expect(missingRules == [
+            "RULE-SET,managed-apps-block,REJECT",
+            "RULE-SET,managed-apps,REJECT",
+            "MATCH,Proxy"
+        ])
+
+        // Profile WITH US-Oregon-WG -> routes to US-Oregon-WG
+        let matchingProfileRunner = """
+        JSON.stringify(main({
+          proxies: [{ name: "US-Oregon-WG", type: "wireguard" }],
+          "proxy-groups": [{ name: "PROXY", type: "select", proxies: ["US-Oregon-WG", "DIRECT"] }],
+          rules: ["MATCH,PROXY"]
+        }, "us-oregon"))
+        """
+        let matchingOut = ctx.evaluateScript(matchingProfileRunner)?.toString() ?? ""
+        #expect(jsException == nil)
+        let matchingObj = try #require(JSONSerialization.jsonObject(with: Data(matchingOut.utf8)) as? [String: Any])
+        let matchingRules = try #require(matchingObj["rules"] as? [String])
+        #expect(matchingRules == [
+            "RULE-SET,managed-apps-block,REJECT",
+            "RULE-SET,managed-apps,US-Oregon-WG",
+            "MATCH,PROXY"
+        ])
+
+        // 2. patchRuntimeConfigYAML also falls back fail-closed to REJECT when YAML proxies lack configured outbound (e.g. FlClash -> Verge switch)
+        let vergeYAMLWithDifferentProxy = """
+        mode: rule
+        proxies:
+        - { name: "AWS-EU-North-WG", type: wireguard, server: 13.51.165.209 }
+        rules:
+        - MATCH,DIRECT
+        """
+        let patchedMissing = try patcher.patchRuntimeConfigYAML(
+            vergeYAMLWithDifferentProxy,
+            ruleSets: ruleSets,
+            wgOutboundName: "US-Oregon-Reality",
+            allowLAN: false,
+            currentTUNEnabled: true
+        )
+        #expect(patchedMissing.contains("- RULE-SET,managed-apps,REJECT"))
+        #expect(!patchedMissing.contains("US-Oregon-Reality"))
+
+        let patchedPresent = try patcher.patchRuntimeConfigYAML(
+            vergeYAMLWithDifferentProxy,
+            ruleSets: ruleSets,
+            wgOutboundName: "AWS-EU-North-WG",
+            allowLAN: false,
+            currentTUNEnabled: true
+        )
+        #expect(patchedPresent.contains("- RULE-SET,managed-apps,AWS-EU-North-WG"))
+    }
 }

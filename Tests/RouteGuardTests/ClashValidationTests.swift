@@ -451,6 +451,57 @@ struct ClashValidationTests {
         #expect(runningVerge.apiURL == "unix://\(fakeUnixSock.path)")
     }
 
+    @Test("Regression: ClashConfigDiscovery respects Verge 2.5.x empty external-controller and enable_external_controller=false instead of stale config.yaml")
+    func vergeDisabledTCPControllerPrefersConfiguredUnixSocketAndListsCandidates() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("routeguard-verge-disc-\(UUID().uuidString)", isDirectory: true)
+        let flDir = root.appendingPathComponent("flclash", isDirectory: true)
+        let vergeDir = root.appendingPathComponent("verge", isDirectory: true)
+        try FileManager.default.createDirectory(at: flDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vergeDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let serviceSock = root.appendingPathComponent("service-verge-mihomo.sock")
+        let sidecarSock = root.appendingPathComponent("sidecar-verge-mihomo.sock")
+
+        // Real Clash Verge Rev 2.5.x state when stopped:
+        // clash-verge.yaml explicitly sets external-controller: '' and points external-controller-unix to sidecar socket;
+        // verge.yaml sets enable_external_controller: false;
+        // stale config.yaml still contains external-controller: 127.0.0.1:9097.
+        try """
+        external-controller: ''
+        external-controller-unix: \(sidecarSock.path)
+        secret: verge-runtime-secret
+        """.write(to: vergeDir.appendingPathComponent("clash-verge.yaml"), atomically: true, encoding: .utf8)
+
+        try """
+        enable_external_controller: false
+        """.write(to: vergeDir.appendingPathComponent("verge.yaml"), atomically: true, encoding: .utf8)
+
+        try """
+        external-controller: 127.0.0.1:9097
+        secret: verge-runtime-secret
+        """.write(to: vergeDir.appendingPathComponent("config.yaml"), atomically: true, encoding: .utf8)
+
+        let discovery = ClashConfigDiscovery(
+            flClashDir: flDir,
+            vergeDir: vergeDir,
+            serviceSocketPath: serviceSock.path
+        )
+
+        // When neither socket exists yet (Verge stopped), primary endpoint must be the configured Unix socket (not stale 127.0.0.1:9097)
+        let whenStopped = try #require(discovery.discoverClashVerge())
+        #expect(whenStopped.apiURL == "unix://\(sidecarSock.path)")
+        #expect(!whenStopped.isServiceMode)
+
+        // When Service Socket comes online, discoverCandidates lists Service Socket first, then Sidecar, then fallback HTTP
+        try Data().write(to: serviceSock)
+        let candidates = discovery.discoverCandidates(for: .vergeController)
+        #expect(candidates.first?.apiURL == "unix://\(serviceSock.path)")
+        #expect(candidates.first?.isServiceMode == true)
+        #expect(candidates.contains(where: { $0.apiURL == "unix://\(sidecarSock.path)" }))
+    }
+
     // MARK: - FlClash Patcher & Override Snippet
 
     @Test("FlClashConfigPatcher patches idempotently, preserves single .routeguard.bak, syncs hashed path, and force-reloads")

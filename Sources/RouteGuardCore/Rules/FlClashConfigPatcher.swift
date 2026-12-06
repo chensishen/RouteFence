@@ -427,6 +427,11 @@ internal enum YAMLConfigEditor {
         return value
     }
 
+    static func isSequenceItemLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        return trimmed == "-" || trimmed.hasPrefix("- ") || trimmed.hasPrefix("-\t")
+    }
+
     /// 查找指定顶层键的起止范围（不含末尾不属于该节的空行）
     static func findTopLevelSectionRange(key: String, in lines: [String]) -> Range<Int>? {
         guard let start = lines.firstIndex(where: { topLevelKey(of: $0) == key }) else {
@@ -436,9 +441,8 @@ internal enum YAMLConfigEditor {
         while end < lines.count {
             let line = lines[end]
             if !isBlankOrComment(line) && leadingSpaces(line) == 0 {
-                // 特例：`rules:` 下的列表项允许 0 空格缩进（`- ...`）
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if key == "rules" && trimmed.hasPrefix("-") {
+                // YAML 允许顶层序列项采用 0 空格缩进（如 Clash Verge serde_yaml 输出的 rules / proxies / proxy-groups）
+                if isSequenceItemLine(line) {
                     end += 1
                     continue
                 }
@@ -451,6 +455,125 @@ internal enum YAMLConfigEditor {
             end -= 1
         }
         return start..<end
+    }
+
+    /// 提取 YAML 中 `proxies:` 与 `proxy-groups:` 已声明的全部出站/策略组名称（支持块映射与流式 `{name: ...}`）
+    static func extractDefinedOutboundNames(from yaml: String) -> Set<String> {
+        let lines = splitLines(yaml)
+        var names: Set<String> = []
+        for sectionKey in ["proxies", "proxy-groups"] {
+            guard let range = findTopLevelSectionRange(key: sectionKey, in: lines) else {
+                continue
+            }
+            let body = Array(lines[(range.lowerBound + 1)..<range.upperBound])
+            guard let itemIndent = body.filter(isSequenceItemLine).map(leadingSpaces).min() else {
+                continue
+            }
+
+            var currentPropIndent: Int?
+            for line in body {
+                guard !isBlankOrComment(line) else { continue }
+                let indent = leadingSpaces(line)
+                if indent == itemIndent && isSequenceItemLine(line) {
+                    currentPropIndent = nil
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    let afterDash = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+                    guard !afterDash.isEmpty else { continue }
+                    if afterDash.hasPrefix("{") {
+                        if let flowName = extractNameFromFlowMapping(afterDash), !flowName.isEmpty {
+                            names.insert(flowName)
+                        }
+                    } else if let colon = afterDash.firstIndex(of: ":") {
+                        let key = unquote(afterDash[..<colon].trimmingCharacters(in: .whitespaces))
+                        if key == "name" {
+                            let val = ClashConfigDiscovery.parseYAMLScalarValue(
+                                String(afterDash[afterDash.index(after: colon)...])
+                            )
+                            if !val.isEmpty {
+                                names.insert(val)
+                            }
+                        }
+                    }
+                } else if indent > itemIndent {
+                    if currentPropIndent == nil {
+                        currentPropIndent = indent
+                    }
+                    if indent == currentPropIndent,
+                       let key = mappingKey(of: line, expectedIndent: indent),
+                       key == "name",
+                       let colon = line.firstIndex(of: ":") {
+                        let val = ClashConfigDiscovery.parseYAMLScalarValue(
+                            String(line[line.index(after: colon)...])
+                        )
+                        if !val.isEmpty {
+                            names.insert(val)
+                        }
+                    }
+                }
+            }
+        }
+        return names
+    }
+
+    private static func extractNameFromFlowMapping(_ flow: String) -> String? {
+        guard flow.hasPrefix("{") else { return nil }
+        let inner = flow.dropFirst().dropLast(flow.hasSuffix("}") ? 1 : 0)
+        // 简单词法扫描顶级逗号分隔键值对，忽略引号内逗号
+        var parts: [String] = []
+        var current = ""
+        var inSingle = false
+        var inDouble = false
+        var escaping = false
+        var braceDepth = 0
+        var bracketDepth = 0
+
+        for ch in inner {
+            if escaping {
+                current.append(ch)
+                escaping = false
+                continue
+            }
+            if inDouble && ch == "\\" {
+                current.append(ch)
+                escaping = true
+                continue
+            }
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+                current.append(ch)
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+                current.append(ch)
+                continue
+            }
+            if !inSingle && !inDouble {
+                if ch == "{" { braceDepth += 1 }
+                else if ch == "}" { braceDepth = max(0, braceDepth - 1) }
+                else if ch == "[" { bracketDepth += 1 }
+                else if ch == "]" { bracketDepth = max(0, bracketDepth - 1) }
+                else if ch == "," && braceDepth == 0 && bracketDepth == 0 {
+                    parts.append(current)
+                    current = ""
+                    continue
+                }
+            }
+            current.append(ch)
+        }
+        if !current.isEmpty {
+            parts.append(current)
+        }
+
+        for part in parts {
+            guard let colon = part.firstIndex(of: ":") else { continue }
+            let key = unquote(part[..<colon].trimmingCharacters(in: .whitespaces))
+            if key == "name" {
+                let rawVal = String(part[part.index(after: colon)...])
+                return ClashConfigDiscovery.parseYAMLScalarValue(rawVal)
+            }
+        }
+        return nil
     }
 
     // MARK: - Top-Level Scalar
@@ -645,6 +768,21 @@ internal enum YAMLConfigEditor {
                 filtered.append(line)
             }
 
+            // 对齐原文件 rules 列表项缩进（兼容 Clash Verge serde_yaml 的 0 空格 `- ...` 与标准 2 空格 `  - ...`）
+            let itemIndents = filtered.filter(isSequenceItemLine).map(leadingSpaces)
+            let resolvedIndentCount = itemIndents.min() ?? 2
+            let ruleIndent = String(repeating: " ", count: resolvedIndentCount)
+            let alignedBlockLine = "\(ruleIndent)- \(formatRuleScalar(blockRuleStr))"
+            let alignedManagedLine = "\(ruleIndent)- \(formatRuleScalar(managedRuleStr))"
+
+            // 若历史上存在混用缩进（如 0 空格与 2 空格交错），统一归一化修复为合法 YAML
+            if Set(itemIndents).count > 1 {
+                filtered = filtered.map { line in
+                    guard isSequenceItemLine(line) else { return line }
+                    return ruleIndent + line.trimmingCharacters(in: .whitespaces)
+                }
+            }
+
             // 2. 分离前置允许保留的规则（/32 WG 直连、回环，以及 allowLAN 下的私网/LAN 规则）
             var leadingPreserved: [String] = []
             var remaining: [String] = []
@@ -671,8 +809,8 @@ internal enum YAMLConfigEditor {
 
             var newSection: [String] = ["rules:"]
             newSection.append(contentsOf: leadingPreserved)
-            newSection.append(blockLine)
-            newSection.append(managedLine)
+            newSection.append(alignedBlockLine)
+            newSection.append(alignedManagedLine)
             newSection.append(contentsOf: remaining)
             lines.replaceSubrange(range, with: newSection)
         } else {
@@ -713,28 +851,60 @@ internal enum YAMLConfigEditor {
                     String(keyLine[keyLine.index(after: $0)...]).trimmingCharacters(in: .whitespaces)
                 } ?? ""
 
-                // 检查子项范围
+                // 检查子项范围（完整支持 YAML 同缩进序列，例如 serde_yaml 的 `  proxy-server-nameserver:\n  - 223.5.5.5`）
                 var endIdx = keyIdx + 1
-                var hasNonEmptyBlockItems = false
+                var itemLineIndices: [Int] = []
                 while endIdx < result.count {
                     let line = result[endIdx]
-                    if !isBlankOrComment(line) && leadingSpaces(line) <= expectedIndent {
-                        break
-                    }
-                    let t = line.trimmingCharacters(in: .whitespaces)
-                    if t.hasPrefix("- ") || (t.hasPrefix("-") && t.count > 1) {
-                        hasNonEmptyBlockItems = true
+                    if !isBlankOrComment(line) {
+                        let lineIndent = leadingSpaces(line)
+                        if lineIndent < expectedIndent {
+                            break
+                        }
+                        if lineIndent == expectedIndent && !isSequenceItemLine(line) {
+                            break
+                        }
+                        if isSequenceItemLine(line) {
+                            itemLineIndices.append(endIdx)
+                        }
                     }
                     endIdx += 1
                 }
 
+                let hasNonEmptyBlockItems = !itemLineIndices.isEmpty
                 let hasInlineNonEmpty = isNonEmptyInlineYAMLArray(afterColon)
                 if !hasInlineNonEmpty && !hasNonEmptyBlockItems {
+                    // 回退末尾空行，避免吞掉节间空行
+                    var replaceEnd = endIdx
+                    while replaceEnd > keyIdx + 1 && result[replaceEnd - 1].trimmingCharacters(in: .whitespaces).isEmpty {
+                        replaceEnd -= 1
+                    }
                     var replacement = ["\(indent)\(listKey):"]
                     for item in defaultValues {
                         replacement.append("\(indent)  - \(item)")
                     }
-                    result.replaceSubrange(keyIdx..<endIdx, with: replacement)
+                    result.replaceSubrange(keyIdx..<replaceEnd, with: replacement)
+                } else if hasNonEmptyBlockItems {
+                    // 自愈修复历史混用缩进（例如既有 `    - 223.5.5.5` 后跟 `  - 223.5.5.5`）并去重
+                    let itemIndents = Set(itemLineIndices.map { leadingSpaces(result[$0]) })
+                    if itemIndents.count > 1 {
+                        let canonicalIndent = String(repeating: " ", count: itemIndents.min() ?? expectedIndent)
+                        var normalizedBlock: [String] = []
+                        var seenValues = Set<String>()
+                        for idx in (keyIdx + 1)..<endIdx {
+                            let line = result[idx]
+                            if isSequenceItemLine(line) {
+                                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                                let valueKey = extractListItemText(line) ?? trimmed
+                                if seenValues.insert(valueKey).inserted {
+                                    normalizedBlock.append(canonicalIndent + trimmed)
+                                }
+                            } else {
+                                normalizedBlock.append(line)
+                            }
+                        }
+                        result.replaceSubrange((keyIdx + 1)..<endIdx, with: normalizedBlock)
+                    }
                 }
             } else {
                 result.append("\(indent)\(listKey):")

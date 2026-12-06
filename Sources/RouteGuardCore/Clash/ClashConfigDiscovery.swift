@@ -98,8 +98,74 @@ public struct ClashConfigDiscovery: Sendable {
         )
     }
 
-    /// 探测 Clash Verge Rev 配置：优先 Service Mode Unix Socket，其次 Sidecar loopback HTTP
+    /// 探测 Clash Verge Rev 配置：优先 Service Mode Unix Socket，其次 Sidecar Unix Socket / loopback HTTP
     public func discoverClashVerge() -> ClashDiscoveryResult? {
+        discoverClashVergeCandidates().first
+    }
+
+    /// 返回指定客户端接入模式的全部合法候选控制端点（按活跃度与优先级排序，用于同客户端内无缝重连而不误切其他客户端）
+    public func discoverCandidates(for accessMode: AccessMode) -> [ClashDiscoveryResult] {
+        switch accessMode {
+        case .flClashController:
+            return discoverFlClashCandidates()
+        case .vergeController:
+            return discoverClashVergeCandidates()
+        case .standaloneCore:
+            return []
+        }
+    }
+
+    private func discoverFlClashCandidates() -> [ClashDiscoveryResult] {
+        let fm = FileManager.default
+        let configURL = flClashDirectory.appendingPathComponent("config.yaml")
+        guard fm.fileExists(atPath: configURL.path),
+              let content = try? String(contentsOf: configURL, encoding: .utf8) else {
+            return []
+        }
+
+        let rawController = Self.parseTopLevelYAMLValue(forKey: "external-controller", in: content)
+        let rawUnix = Self.parseTopLevelYAMLValue(forKey: "external-controller-unix", in: content)
+        let secret = Self.parseTopLevelYAMLValue(forKey: "secret", in: content) ?? ""
+        let activeProfile = findFlClashActiveProfile()
+
+        var urls: [String] = []
+        if let unixPath = rawUnix, !unixPath.isEmpty {
+            let normalizedUnix = Self.normalizeControllerAddress(unixPath)
+            let socketFilePath = normalizedUnix.hasPrefix("unix://")
+                ? String(normalizedUnix.dropFirst("unix://".count))
+                : normalizedUnix
+            if fm.fileExists(atPath: socketFilePath), (try? ClashEndpoint.parse(normalizedUnix)) != nil {
+                urls.append(normalizedUnix)
+            }
+        }
+        if let rawController, !rawController.isEmpty {
+            let normalized = Self.normalizeControllerAddress(rawController)
+            if (try? ClashEndpoint.parse(normalized)) != nil {
+                urls.append(normalized)
+            } else if urls.isEmpty {
+                return []
+            }
+        }
+        if urls.isEmpty {
+            urls.append("http://127.0.0.1:9090")
+        }
+
+        var seen = Set<String>()
+        return urls.compactMap { apiURL in
+            guard seen.insert(apiURL).inserted else { return nil }
+            return ClashDiscoveryResult(
+                accessMode: .flClashController,
+                apiURL: apiURL,
+                secret: secret,
+                configPath: configURL.path,
+                activeProfilePath: activeProfile,
+                isServiceMode: false,
+                detectedClients: [.flClashController]
+            )
+        }
+    }
+
+    private func discoverClashVergeCandidates() -> [ClashDiscoveryResult] {
         let fm = FileManager.default
         let runtimeConfigURL = clashVergeDirectory.appendingPathComponent("clash-verge.yaml")
         let vergeConfigURL = clashVergeDirectory.appendingPathComponent("verge.yaml")
@@ -111,15 +177,10 @@ public struct ClashConfigDiscovery: Sendable {
 
         let serviceSocketExists = !clashVergeServiceSocketPath.isEmpty
             && fm.fileExists(atPath: clashVergeServiceSocketPath)
-        let dirExists = fm.fileExists(atPath: clashVergeDirectory.path)
-
-        guard serviceSocketExists || runtimeYAML != nil || vergeYAML != nil || fallbackYAML != nil || dirExists else {
-            return nil
-        }
 
         // 若目录既不存在核心配置，也没有 Service Socket，则视为未安装
         guard serviceSocketExists || runtimeYAML != nil || vergeYAML != nil || fallbackYAML != nil else {
-            return nil
+            return []
         }
 
         let secret = Self.firstNonNil([
@@ -140,75 +201,106 @@ public struct ClashConfigDiscovery: Sendable {
 
         let activeProfile = findClashVergeActiveProfile()
 
+        var candidates: [ClashDiscoveryResult] = []
+        var seenURLs = Set<String>()
+
+        func appendCandidate(apiURL: String, isServiceMode: Bool) {
+            guard !apiURL.isEmpty,
+                  (try? ClashEndpoint.parse(apiURL)) != nil,
+                  seenURLs.insert(apiURL).inserted else {
+                return
+            }
+            candidates.append(
+                ClashDiscoveryResult(
+                    accessMode: .vergeController,
+                    apiURL: apiURL,
+                    secret: secret,
+                    configPath: configPath,
+                    activeProfilePath: activeProfile,
+                    isServiceMode: isServiceMode,
+                    detectedClients: [.vergeController]
+                )
+            )
+        }
+
+        // 1. Service Mode Unix Socket（存在时最高优先级）
         if serviceSocketExists {
             let socketEndpoint = clashVergeServiceSocketPath.hasPrefix("unix://")
                 ? clashVergeServiceSocketPath
                 : "unix://\(clashVergeServiceSocketPath)"
-            guard (try? ClashEndpoint.parse(socketEndpoint)) != nil else {
-                return nil
-            }
-            return ClashDiscoveryResult(
-                accessMode: .vergeController,
-                apiURL: socketEndpoint,
-                secret: secret,
-                configPath: configPath,
-                activeProfilePath: activeProfile,
-                isServiceMode: true,
-                detectedClients: [.vergeController]
-            )
+            appendCandidate(apiURL: socketEndpoint, isServiceMode: true)
         }
 
-        // 2. Sidecar Unix Socket（K6：识别 clash-verge.yaml / config.yaml 中的 external-controller-unix）
+        // 2. Sidecar Unix Socket（clash-verge.yaml / verge.yaml / config.yaml 中的 external-controller-unix）
         let rawUnix = Self.firstNonNil([
             runtimeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller-unix", in: $0) },
             vergeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller-unix", in: $0) },
             fallbackYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller-unix", in: $0) }
         ])
-
-        let rawController = Self.firstNonNil([
-            runtimeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller", in: $0) },
-            vergeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller", in: $0) },
-            fallbackYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller", in: $0) }
-        ])
-
-        let apiURL: String
+        let normalizedUnix: String?
+        let sidecarSocketExists: Bool
         if let rawUnix, !rawUnix.isEmpty {
-            let normalizedUnix = Self.normalizeControllerAddress(rawUnix)
-            let socketFilePath = normalizedUnix.hasPrefix("unix://")
-                ? String(normalizedUnix.dropFirst("unix://".count))
-                : normalizedUnix
-            if fm.fileExists(atPath: socketFilePath), (try? ClashEndpoint.parse(normalizedUnix)) != nil {
-                apiURL = normalizedUnix
-            } else if let rawController, !rawController.isEmpty {
-                let normalized = Self.normalizeControllerAddress(rawController)
-                guard (try? ClashEndpoint.parse(normalized)) != nil else {
-                    return nil
-                }
-                apiURL = normalized
-            } else if (try? ClashEndpoint.parse(normalizedUnix)) != nil {
-                apiURL = normalizedUnix
-            } else {
-                apiURL = "http://127.0.0.1:9097"
-            }
-        } else if let rawController, !rawController.isEmpty {
-            let normalized = Self.normalizeControllerAddress(rawController)
-            guard (try? ClashEndpoint.parse(normalized)) != nil else {
-                return nil
-            }
-            apiURL = normalized
+            let norm = Self.normalizeControllerAddress(rawUnix)
+            let socketFilePath = norm.hasPrefix("unix://")
+                ? String(norm.dropFirst("unix://".count))
+                : norm
+            normalizedUnix = norm
+            sidecarSocketExists = fm.fileExists(atPath: socketFilePath)
         } else {
-            apiURL = "http://127.0.0.1:9097"
+            normalizedUnix = nil
+            sidecarSocketExists = false
         }
 
-        return ClashDiscoveryResult(
-            accessMode: .vergeController,
-            apiURL: apiURL,
-            secret: secret,
-            configPath: configPath,
-            activeProfilePath: activeProfile,
-            isServiceMode: false,
-            detectedClients: [.vergeController]
-        )
+        if let normalizedUnix, sidecarSocketExists {
+            appendCandidate(apiURL: normalizedUnix, isServiceMode: false)
+        }
+
+        // 3. HTTP external-controller：尊重 clash-verge.yaml 中显式置空（`external-controller: ''`）与 verge.yaml 中 `enable_external_controller: false`，
+        //    避免在 Clash Verge 2.5.x 默认关闭 TCP 控制口时误回退到陈旧 config.yaml 的 127.0.0.1:9097
+        let runtimeControllerValue = runtimeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller", in: $0) }
+        let vergeTCPDisabled = vergeYAML
+            .flatMap { Self.parseTopLevelYAMLValue(forKey: "enable_external_controller", in: $0) }
+            .flatMap { Self.parseYAMLBool($0) } == false
+
+        let activeRawController: String?
+        if let runtimeControllerValue {
+            // clash-verge.yaml 显式存在 external-controller 键：非空即生效，显式置空则不回退到旧 config.yaml
+            activeRawController = runtimeControllerValue.isEmpty ? nil : runtimeControllerValue
+        } else if vergeTCPDisabled {
+            activeRawController = nil
+        } else {
+            activeRawController = Self.firstNonNil([
+                vergeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller", in: $0) },
+                fallbackYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller", in: $0) }
+            ])
+        }
+
+        if let activeRawController, !activeRawController.isEmpty {
+            let normalized = Self.normalizeControllerAddress(activeRawController)
+            if (try? ClashEndpoint.parse(normalized)) != nil {
+                appendCandidate(apiURL: normalized, isServiceMode: false)
+            } else if candidates.isEmpty && normalizedUnix == nil {
+                return []
+            }
+        }
+
+        // 4. 若 Sidecar Unix Socket 已配置但当前尚未创建（Clash Verge 尚未启动或重启中），优先使用该 Unix Socket
+        if let normalizedUnix, !sidecarSocketExists {
+            appendCandidate(apiURL: normalizedUnix, isServiceMode: false)
+        }
+
+        // 5. 兜底回退（兼容仅有 config.yaml 或用户手动开启 TCP 控制口但尚未写入 clash-verge.yaml 的情形）
+        if let fallbackController = fallbackYAML.flatMap({ Self.parseTopLevelYAMLValue(forKey: "external-controller", in: $0) }),
+           !fallbackController.isEmpty {
+            let normalized = Self.normalizeControllerAddress(fallbackController)
+            appendCandidate(apiURL: normalized, isServiceMode: false)
+        }
+
+        if candidates.isEmpty {
+            appendCandidate(apiURL: "http://127.0.0.1:9097", isServiceMode: false)
+        }
+
+        return candidates
     }
 
     /// 实时从客户端配置读取 API Secret（不落盘至 SQLite）

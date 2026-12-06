@@ -252,7 +252,8 @@ public final class AppCoordinator: ObservableObject {
         if let discovered {
             lastDiscovery = discovered
             discoveredSecret = discovered.secret
-            if discovered.accessMode == .vergeController && discovered.isServiceMode {
+            if discovered.accessMode == .vergeController
+                && (discovered.isServiceMode || Self.isExistingUnixSocketURL(discovered.apiURL)) {
                 settings.clashAPIURL = discovered.apiURL
             }
         }
@@ -308,6 +309,37 @@ public final class AppCoordinator: ObservableObject {
         return modes
     }
 
+    private func syncRuleProviderPaths(for mode: AccessMode) {
+        switch mode {
+        case .flClashController:
+            let patcher = FlClashConfigPatcher(
+                managedProviderName: settings.ruleProviderName,
+                blockProviderName: settings.blockRuleProviderName
+            )
+            settings.ruleProviderPath = patcher.managedRuleFileURL.path
+            settings.blockRuleProviderPath = patcher.blockRuleFileURL.path
+        case .vergeController:
+            // Clash Verge Rev 使用 Merge.yaml / Script.js 内联规则集，清空遗留的 FlClash 文件路径
+            settings.ruleProviderPath = ""
+            settings.blockRuleProviderPath = ""
+        case .standaloneCore:
+            break
+        }
+    }
+
+    private static func isExistingUnixSocketURL(_ rawURL: String) -> Bool {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path: String
+        if trimmed.hasPrefix("unix://") {
+            path = String(trimmed.dropFirst("unix://".count))
+        } else if trimmed.hasPrefix("/") {
+            path = trimmed
+        } else {
+            return false
+        }
+        return !path.isEmpty && FileManager.default.fileExists(atPath: path)
+    }
+
     private func performAutoDiscoveryOnStartup() {
         let all = discovery.discoverAll()
         discoveryResults = all
@@ -319,13 +351,30 @@ public final class AppCoordinator: ObservableObject {
                 settings.accessMode = preferred.accessMode
                 settings.clashAPIURL = preferred.apiURL
                 discoveredSecret = preferred.secret
+                syncRuleProviderPaths(for: preferred.accessMode)
                 Task { await persistSettingsSilently() }
             }
         } else if let matched = discovery.discover(preferredMode: settings.accessMode, runningClients: running) {
             lastDiscovery = matched
             discoveredSecret = matched.secret
-            if settings.clashAPIURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            var changed = false
+            let currentURL = settings.clashAPIURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if currentURL.isEmpty {
                 settings.clashAPIURL = matched.apiURL
+                changed = true
+            } else if settings.accessMode == .vergeController
+                        && currentURL != matched.apiURL
+                        && Self.isExistingUnixSocketURL(matched.apiURL)
+                        && !Self.isExistingUnixSocketURL(currentURL) {
+                // Clash Verge 在 Service Mode 与 Sidecar Mode 之间切换时，自动对齐到当前存活 Socket
+                settings.clashAPIURL = matched.apiURL
+                changed = true
+            }
+            if settings.accessMode == .vergeController && !settings.ruleProviderPath.isEmpty {
+                syncRuleProviderPaths(for: .vergeController)
+                changed = true
+            }
+            if changed {
                 Task { await persistSettingsSilently() }
             }
         } else {
@@ -346,18 +395,16 @@ public final class AppCoordinator: ObservableObject {
             return
         }
 
+        let modeChanged = settings.accessMode != result.accessMode
         lastDiscovery = result
         settings.accessMode = result.accessMode
         settings.clashAPIURL = result.apiURL
         discoveredSecret = result.secret
+        syncRuleProviderPaths(for: result.accessMode)
 
-        if result.accessMode == .flClashController {
-            let patcher = FlClashConfigPatcher(
-                managedProviderName: settings.ruleProviderName,
-                blockProviderName: settings.blockRuleProviderName
-            )
-            settings.ruleProviderPath = patcher.managedRuleFileURL.path
-            settings.blockRuleProviderPath = patcher.blockRuleFileURL.path
+        if modeChanged {
+            proxiesMap = [:]
+            availableProxies = []
         }
 
         await persistSettings()
@@ -366,10 +413,17 @@ public final class AppCoordinator: ObservableObject {
         await watchdog.updateClient(clashClient)
         await restartTrafficCollector()
         _ = await watchdog.pollOnce(forceDelayProbe: false)
-        await refreshProxies(silent: false)
+        await refreshProxies(silent: false, allowCrossClientFallback: false)
         await syncGuardianNow(forceFlushDNS: false)
 
-        let modeDesc = result.isServiceMode ? "\(result.accessMode.displayName)（Service Socket）" : result.accessMode.displayName
+        let modeDesc: String
+        if result.isServiceMode {
+            modeDesc = "\(result.accessMode.displayName)（Service Socket）"
+        } else if result.apiURL.hasPrefix("unix://") {
+            modeDesc = "\(result.accessMode.displayName)（Unix Socket）"
+        } else {
+            modeDesc = result.accessMode.displayName
+        }
         showNotice("已自动读取：\(modeDesc) → \(result.apiURL)")
     }
 
@@ -383,10 +437,9 @@ public final class AppCoordinator: ObservableObject {
                 return loaded
             }
         }
-        let fresh = discovery.readSecret(for: settings.accessMode)
-        if !fresh.isEmpty {
-            discoveredSecret = fresh
-            return fresh
+        if let discovered = discovery.discover(preferredMode: settings.accessMode) {
+            discoveredSecret = discovered.secret
+            return discovered.secret
         }
         return discoveredSecret
     }
@@ -430,12 +483,11 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    public func refreshProxies(silent: Bool = false) async {
+    public func refreshProxies(silent: Bool = false, allowCrossClientFallback: Bool = false) async {
         // 每次刷新前实时重读当前客户端配置中的最新密钥，避免 Clash 重启后使用旧随机 secret 触发 401（K6）
         if !hasManualSecretStored {
-            let freshSecret = discovery.readSecret(for: settings.accessMode)
-            if !freshSecret.isEmpty {
-                discoveredSecret = freshSecret
+            if let discovered = discovery.discover(preferredMode: settings.accessMode) {
+                discoveredSecret = discovered.secret
             }
             rebuildClashClient()
         }
@@ -453,8 +505,8 @@ public final class AppCoordinator: ObservableObject {
                 }
                 return
             } catch {
-                // K6: 遇到 401 或连接失败时，自动探测当前运行中的客户端并重试一次
-                if let recovered = await attemptAutoRecoverProxyClient() {
+                // K6: 遇到 401 或连接失败时，优先探测当前接入模式下的全部候选端点（如 Verge Service Socket / Sidecar Socket / HTTP）
+                if let recovered = await attemptAutoRecoverProxyClient(allowCrossClientFallback: allowCrossClientFallback) {
                     do {
                         let merged = try await fetchMergedProxies(using: recovered)
                         proxiesMap = merged
@@ -478,7 +530,7 @@ public final class AppCoordinator: ObservableObject {
         }
 
         // clashClient 为空时尝试自动探测存活客户端
-        if let recovered = await attemptAutoRecoverProxyClient() {
+        if let recovered = await attemptAutoRecoverProxyClient(allowCrossClientFallback: allowCrossClientFallback) {
             do {
                 let merged = try await fetchMergedProxies(using: recovered)
                 proxiesMap = merged
@@ -516,29 +568,40 @@ public final class AppCoordinator: ObservableObject {
         return merged
     }
 
-    private func attemptAutoRecoverProxyClient() async -> ClashAPIClient? {
+    private func attemptAutoRecoverProxyClient(allowCrossClientFallback: Bool) async -> ClashAPIClient? {
         let all = discovery.discoverAll()
         discoveryResults = all
-        guard !all.isEmpty else { return nil }
 
-        let running = runningClientModes()
-        let ordered = all.sorted { lhs, rhs in
-            let lRun = running.contains(lhs.accessMode) ? 0 : 1
-            let rRun = running.contains(rhs.accessMode) ? 0 : 1
-            if lRun != rRun { return lRun < rRun }
-            if lhs.accessMode == settings.accessMode && rhs.accessMode != settings.accessMode { return true }
-            if rhs.accessMode == settings.accessMode && lhs.accessMode != settings.accessMode { return false }
-            return lhs.isServiceMode && !rhs.isServiceMode
+        // 1. 始终优先尝试当前选定 accessMode 的全部候选端点（例如 Verge 的 Service Socket -> Sidecar Socket -> HTTP），绝不静默把用户切回旧客户端
+        var candidates = discovery.discoverCandidates(for: settings.accessMode)
+
+        // 2. 仅在明确允许跨客户端回退时（如首次未配置启动）才尝试其他客户端
+        if allowCrossClientFallback {
+            let running = runningClientModes()
+            let otherClients = all
+                .filter { $0.accessMode != settings.accessMode }
+                .sorted { lhs, rhs in
+                    let lRun = running.contains(lhs.accessMode) ? 0 : 1
+                    let rRun = running.contains(rhs.accessMode) ? 0 : 1
+                    if lRun != rRun { return lRun < rRun }
+                    return lhs.isServiceMode && !rhs.isServiceMode
+                }
+            candidates.append(contentsOf: otherClients)
         }
 
-        for candidate in ordered {
-            guard let candidateClient = try? ClashAPIClient(urlString: candidate.apiURL, secret: candidate.secret) else {
+        var seenKeys = Set<String>()
+        for candidate in candidates {
+            let dedupeKey = "\(candidate.accessMode.rawValue)|\(candidate.apiURL)"
+            guard seenKeys.insert(dedupeKey).inserted else { continue }
+            let effectiveSecret = hasManualSecretStored ? resolvedClashSecret() : candidate.secret
+            guard let candidateClient = try? ClashAPIClient(urlString: candidate.apiURL, secret: effectiveSecret) else {
                 continue
             }
             if (try? await candidateClient.getProxies()) != nil {
                 lastDiscovery = candidate
                 settings.accessMode = candidate.accessMode
                 settings.clashAPIURL = candidate.apiURL
+                syncRuleProviderPaths(for: candidate.accessMode)
                 discoveredSecret = candidate.secret
                 clashClient = candidateClient
                 await persistSettingsSilently()
@@ -746,22 +809,27 @@ public final class AppCoordinator: ObservableObject {
 
         if previousURL != settings.clashAPIURL || previousMode != settings.accessMode {
             if previousMode != settings.accessMode {
+                // 切换客户端时立即清空旧客户端的代理节点缓存，并同步/清理规则集文件路径
+                proxiesMap = [:]
+                availableProxies = []
+                syncRuleProviderPaths(for: settings.accessMode)
+
                 if let discovered = discovery.discover(preferredMode: settings.accessMode) {
                     lastDiscovery = discovered
                     discoveredSecret = discovered.secret
                     if previousURL == settings.clashAPIURL {
                         settings.clashAPIURL = discovered.apiURL
-                        await persistSettings()
-                        await watchdog.updateSettings(settings)
                     }
                 } else {
                     discoveredSecret = discovery.readSecret(for: settings.accessMode)
                 }
+                await persistSettings()
+                await watchdog.updateSettings(settings)
             }
             rebuildClashClient()
             await watchdog.updateClient(clashClient)
             await restartTrafficCollector()
-            await refreshProxies(silent: false)
+            await refreshProxies(silent: false, allowCrossClientFallback: false)
         }
 
         if resyncClash {
@@ -967,11 +1035,6 @@ public final class AppCoordinator: ObservableObject {
             )
             if let client = clashClient, health.coreReachable {
                 await watchdog.beginConfigReload()
-                defer {
-                    Task { [watchdog] in
-                        await watchdog.endConfigReload()
-                    }
-                }
                 do {
                     _ = try await patcher.applyAndReload(
                         ruleSets: ruleSets,
@@ -984,13 +1047,14 @@ public final class AppCoordinator: ObservableObject {
                         lastErrorMessage = "同步 Clash Verge Rev 规则失败：\(error.localizedDescription)"
                     }
                 }
+                await watchdog.endConfigReload()
             } else {
-                // Clash 离线时依然静默更新磁盘持久化文件，绝不弹出连接失败误报（R3）
+                // Clash 离线时静默更新磁盘持久化文件，且保留原有 tun.enable 避免误关 TUN（R3）
                 try? patcher.patchFilesOnDisk(
                     ruleSets: ruleSets,
                     wgOutboundName: outbound,
                     allowLAN: settings.allowLAN,
-                    currentTUNEnabled: health.tunConfigEnabled
+                    currentTUNEnabled: nil
                 )
             }
 
@@ -1204,16 +1268,33 @@ public final class AppCoordinator: ObservableObject {
             recomputeProtectionEvaluation()
         }
 
-        // 若控制口探测失败且未配置手动密钥，自动检测 Clash 客户端是否因重启轮换了随机 secret，避免持续 401
-        if !newHealth.coreReachable && !hasManualSecretStored && !isPatchingConfig {
+        // 若控制口探测失败，定期重读当前接入模式的最新端点（如 Verge Service <-> Sidecar Socket 切换）与轮换 secret，避免长期失联或 401
+        if !newHealth.coreReachable && !isPatchingConfig {
             if now.timeIntervalSince(lastSecretRefreshAttemptAt) >= 2.0 {
                 lastSecretRefreshAttemptAt = now
-                let freshSecret = discovery.readSecret(for: settings.accessMode)
-                if !freshSecret.isEmpty && freshSecret != discoveredSecret {
-                    discoveredSecret = freshSecret
-                    rebuildClashClient()
-                    await watchdog.updateClient(clashClient)
-                    await restartTrafficCollector()
+                let candidates = discovery.discoverCandidates(for: settings.accessMode)
+                if let primary = candidates.first {
+                    let currentURL = settings.clashAPIURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let shouldSwitchEndpoint = primary.apiURL != currentURL
+                        && (primary.isServiceMode
+                            || Self.isExistingUnixSocketURL(primary.apiURL)
+                            || (currentURL.hasPrefix("unix://") && !Self.isExistingUnixSocketURL(currentURL)))
+                    let secretChanged = !hasManualSecretStored && primary.secret != discoveredSecret
+
+                    if shouldSwitchEndpoint || secretChanged {
+                        lastDiscovery = primary
+                        if shouldSwitchEndpoint {
+                            settings.clashAPIURL = primary.apiURL
+                            await persistSettingsSilently()
+                            await watchdog.updateSettings(settings)
+                        }
+                        if !hasManualSecretStored {
+                            discoveredSecret = primary.secret
+                        }
+                        rebuildClashClient()
+                        await watchdog.updateClient(clashClient)
+                        await restartTrafficCollector()
+                    }
                 }
             }
         }

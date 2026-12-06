@@ -143,24 +143,33 @@ public struct ClashVergeConfigPatcher: Sendable {
         )
     }
 
-    /// 4. 幂等修补 `clash-verge.yaml`：对齐 `tun.enable`、写入 inline 规则集与置顶规则
+    /// 4. 幂等修补 `clash-verge.yaml`：对齐 `tun.enable`（为 `nil` 时保留原值）、写入 inline 规则集与置顶规则
+    /// - 若配置文件声明了 `proxies` / `proxy-groups` 但不含 `wgOutboundName`，规则目标自动 fail-closed 回退为 `REJECT`，避免 Mihomo 重载时报 `proxy not found`
     public func patchRuntimeConfigYAML(
         _ originalYAML: String,
         ruleSets: GeneratedRuleSets,
         wgOutboundName: String,
         allowLAN: Bool,
-        currentTUNEnabled: Bool
+        currentTUNEnabled: Bool? = nil
     ) throws -> String {
         let outbound = wgOutboundName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !outbound.isEmpty else {
             throw ConfigPatchError.missingOutboundName
         }
 
+        let definedOutbounds = YAMLConfigEditor.extractDefinedOutboundNames(from: originalYAML)
+        let isBuiltIn = ClashProxyInfo.builtInNonProxyNames.contains(outbound.uppercased())
+        let effectiveOutbound = (definedOutbounds.isEmpty || isBuiltIn || definedOutbounds.contains(outbound))
+            ? outbound
+            : "REJECT"
+
         var yaml = originalYAML
         yaml = YAMLConfigEditor.setTopLevelScalar(in: yaml, key: "mode", value: "rule")
         yaml = YAMLConfigEditor.setTopLevelScalar(in: yaml, key: "ipv6", value: "false")
         yaml = YAMLConfigEditor.setTopLevelScalar(in: yaml, key: "find-process-mode", value: "always")
-        yaml = YAMLConfigEditor.patchTUNEnable(in: yaml, enabled: currentTUNEnabled)
+        if let currentTUNEnabled {
+            yaml = YAMLConfigEditor.patchTUNEnable(in: yaml, enabled: currentTUNEnabled)
+        }
         yaml = YAMLConfigEditor.patchDNSSection(
             in: yaml,
             ensureProxyServerNameserver: true,
@@ -177,7 +186,7 @@ public struct ClashVergeConfigPatcher: Sendable {
             in: yaml,
             blockProviderName: blockProviderName,
             managedProviderName: managedProviderName,
-            wgOutboundName: outbound,
+            wgOutboundName: effectiveOutbound,
             allowLAN: allowLAN
         )
         return yaml
@@ -190,7 +199,7 @@ public struct ClashVergeConfigPatcher: Sendable {
         ruleSets: GeneratedRuleSets,
         wgOutboundName: String,
         allowLAN: Bool,
-        currentTUNEnabled: Bool
+        currentTUNEnabled: Bool? = nil
     ) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: vergeDirectory, withIntermediateDirectories: true)
@@ -416,10 +425,31 @@ public struct ClashVergeConfigPatcher: Sendable {
             }
           }
 
+          const hasDefinedProxies =
+            (Array.isArray(config.proxies) && config.proxies.length > 0) ||
+            (Array.isArray(config["proxy-groups"]) && config["proxy-groups"].length > 0);
+
+          const hasNamedOutbound = (name) => {
+            const upper = String(name).toUpperCase();
+            if (["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"].includes(upper)) {
+              return true;
+            }
+            if (Array.isArray(config.proxies) && config.proxies.some((p) => p && p.name === name)) {
+              return true;
+            }
+            if (Array.isArray(config["proxy-groups"]) && config["proxy-groups"].some((g) => g && g.name === name)) {
+              return true;
+            }
+            return false;
+          };
+
+          // 若当前订阅/配置不含目标节点，fail-closed 回退为 REJECT：既防止泄漏，也避免 Clash Verge 切订阅时校验报 proxy not found
+          const effectiveOutbound = (!hasDefinedProxies || hasNamedOutbound(rgOutbound)) ? rgOutbound : "REJECT";
+
           config.rules = [
             ...leading,
             `RULE-SET,${rgBlockProvider},REJECT`,
-            `RULE-SET,${rgManagedProvider},${rgOutbound}`,
+            `RULE-SET,${rgManagedProvider},${effectiveOutbound}`,
             ...rest
           ];
 

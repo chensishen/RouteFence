@@ -115,7 +115,10 @@ public struct SettingsView: View {
                     .buttonStyle(.borderedProminent)
 
                     if let discovered = coordinator.lastDiscovery {
-                        Text("已探测：\(discovered.isServiceMode ? "Service Socket" : "HTTP Loopback") · \(discovered.configPath)")
+                        let transportLabel = discovered.isServiceMode
+                            ? "Service Socket"
+                            : (discovered.apiURL.hasPrefix("unix://") ? "Unix Socket" : "HTTP Loopback")
+                        Text("已探测：\(transportLabel) · \(discovered.configPath)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)

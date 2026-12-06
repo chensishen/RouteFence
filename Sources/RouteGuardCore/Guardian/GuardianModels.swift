@@ -46,6 +46,18 @@ public struct GuardianConfig: Codable, Equatable, Sendable {
     public var clashAPIURL: String
     public var expectedRuleProvidersHealthy: Bool
     public var flushDNSNonce: Int
+    public var transitionBlocking: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case masterEnabled
+        case allowLAN
+        case apps
+        case vpnHealthy
+        case clashAPIURL
+        case expectedRuleProvidersHealthy
+        case flushDNSNonce
+        case transitionBlocking
+    }
 
     public init(
         masterEnabled: Bool = true,
@@ -54,7 +66,8 @@ public struct GuardianConfig: Codable, Equatable, Sendable {
         vpnHealthy: Bool = false,
         clashAPIURL: String = "",
         expectedRuleProvidersHealthy: Bool = false,
-        flushDNSNonce: Int = 0
+        flushDNSNonce: Int = 0,
+        transitionBlocking: Bool = false
     ) {
         self.masterEnabled = masterEnabled
         self.allowLAN = allowLAN
@@ -63,6 +76,19 @@ public struct GuardianConfig: Codable, Equatable, Sendable {
         self.clashAPIURL = clashAPIURL
         self.expectedRuleProvidersHealthy = expectedRuleProvidersHealthy
         self.flushDNSNonce = flushDNSNonce
+        self.transitionBlocking = transitionBlocking
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.masterEnabled = try container.decode(Bool.self, forKey: .masterEnabled)
+        self.allowLAN = try container.decode(Bool.self, forKey: .allowLAN)
+        self.apps = try container.decode([GuardianAppEntry].self, forKey: .apps)
+        self.vpnHealthy = try container.decode(Bool.self, forKey: .vpnHealthy)
+        self.clashAPIURL = try container.decode(String.self, forKey: .clashAPIURL)
+        self.expectedRuleProvidersHealthy = try container.decode(Bool.self, forKey: .expectedRuleProvidersHealthy)
+        self.flushDNSNonce = try container.decode(Int.self, forKey: .flushDNSNonce)
+        self.transitionBlocking = try container.decodeIfPresent(Bool.self, forKey: .transitionBlocking) ?? false
     }
 
     /// IPC 边界配置消毒：剔除换行、空字节、非绝对路径、以及系统/Clash 受保护路径
@@ -115,7 +141,8 @@ public struct GuardianConfig: Codable, Equatable, Sendable {
             vpnHealthy: vpnHealthy,
             clashAPIURL: validatedAPI,
             expectedRuleProvidersHealthy: expectedRuleProvidersHealthy,
-            flushDNSNonce: max(0, flushDNSNonce)
+            flushDNSNonce: max(0, flushDNSNonce),
+            transitionBlocking: transitionBlocking
         )
     }
 
@@ -221,8 +248,9 @@ public enum GuardianRouteTable {
         "16.0.0.0/5", "24.0.0.0/5",
         // 32.0.0.0/3 -> /4
         "32.0.0.0/4", "48.0.0.0/4",
-        // 64.0.0.0/2 -> /3
-        "64.0.0.0/3", "96.0.0.0/3",
+        // 64.0.0.0/2 -> /3 & split 96..126 to strictly exclude 127.0.0.0/8 (loopback)
+        "64.0.0.0/3",
+        "96.0.0.0/4", "112.0.0.0/5", "120.0.0.0/6", "124.0.0.0/7", "126.0.0.0/8",
         // 128.0.0.0/1 -> /2 (128/2 and 192/2; excludes multicast >= 224/4 via more specific blocks)
         "128.0.0.0/2",
         "192.0.0.0/3"

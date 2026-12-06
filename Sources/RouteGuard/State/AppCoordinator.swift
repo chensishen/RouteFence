@@ -406,6 +406,13 @@ public final class AppCoordinator: ObservableObject {
 
         let modeChanged = settings.accessMode != result.accessMode
         await withTransitionBarrier {
+            await trafficCollector?.stopPolling()
+            await trafficCollector?.resetState()
+            await trafficCollector?.beginReloadSuppression()
+            liveConnections = []
+            perAppActiveCounts = [:]
+            offRouteAppIDs = []
+
             if modeChanged {
                 recordValidOutboundIfSafe(settings.wgOutboundName, for: settings.accessMode)
             }
@@ -429,8 +436,11 @@ public final class AppCoordinator: ObservableObject {
             rebuildClashClient()
             await watchdog.updateSettings(settings)
             await watchdog.updateClient(clashClient)
-            await restartTrafficCollector()
-            await refreshProxies(silent: false, allowCrossClientFallback: false)
+            await refreshProxiesInternal(
+                silent: false,
+                allowCrossClientFallback: false,
+                restartCollectorOnRecover: false
+            )
 
             if modeChanged, !proxiesMap.isEmpty {
                 let resolution = SmartOutboundResolver.resolve(
@@ -445,6 +455,10 @@ public final class AppCoordinator: ObservableObject {
                     showAutoSwitchNotice: false
                 )
             }
+
+            await trafficCollector?.beginReloadSuppression()
+            await restartTrafficCollector()
+            await trafficCollector?.endReloadSuppression()
         }
 
         let modeDesc: String
@@ -515,6 +529,18 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func refreshProxies(silent: Bool = false, allowCrossClientFallback: Bool = false) async {
+        await refreshProxiesInternal(
+            silent: silent,
+            allowCrossClientFallback: allowCrossClientFallback,
+            restartCollectorOnRecover: true
+        )
+    }
+
+    private func refreshProxiesInternal(
+        silent: Bool,
+        allowCrossClientFallback: Bool,
+        restartCollectorOnRecover: Bool
+    ) async {
         // 每次刷新前实时重读当前客户端配置中的最新密钥，避免 Clash 重启后使用旧随机 secret 触发 401（K6）
         if !hasManualSecretStored {
             if let discovered = discovery.discover(preferredMode: settings.accessMode) {
@@ -537,7 +563,10 @@ public final class AppCoordinator: ObservableObject {
                 return
             } catch {
                 // K6: 遇到 401 或连接失败时，优先探测当前接入模式下的全部候选端点（如 Verge Service Socket / Sidecar Socket / HTTP）
-                if let recovered = await attemptAutoRecoverProxyClient(allowCrossClientFallback: allowCrossClientFallback) {
+                if let recovered = await attemptAutoRecoverProxyClient(
+                    allowCrossClientFallback: allowCrossClientFallback,
+                    restartCollectorOnRecover: restartCollectorOnRecover
+                ) {
                     do {
                         let merged = try await fetchMergedProxies(using: recovered)
                         proxiesMap = merged
@@ -561,7 +590,10 @@ public final class AppCoordinator: ObservableObject {
         }
 
         // clashClient 为空时尝试自动探测存活客户端
-        if let recovered = await attemptAutoRecoverProxyClient(allowCrossClientFallback: allowCrossClientFallback) {
+        if let recovered = await attemptAutoRecoverProxyClient(
+            allowCrossClientFallback: allowCrossClientFallback,
+            restartCollectorOnRecover: restartCollectorOnRecover
+        ) {
             do {
                 let merged = try await fetchMergedProxies(using: recovered)
                 proxiesMap = merged
@@ -599,7 +631,10 @@ public final class AppCoordinator: ObservableObject {
         return merged
     }
 
-    private func attemptAutoRecoverProxyClient(allowCrossClientFallback: Bool) async -> ClashAPIClient? {
+    private func attemptAutoRecoverProxyClient(
+        allowCrossClientFallback: Bool,
+        restartCollectorOnRecover: Bool = true
+    ) async -> ClashAPIClient? {
         let all = discovery.discoverAll()
         discoveryResults = all
 
@@ -638,7 +673,9 @@ public final class AppCoordinator: ObservableObject {
                 await persistSettingsSilently()
                 await watchdog.updateSettings(settings)
                 await watchdog.updateClient(candidateClient)
-                await restartTrafficCollector()
+                if restartCollectorOnRecover && !isSwitchingClient {
+                    await restartTrafficCollector()
+                }
                 return candidateClient
             }
         }
@@ -675,6 +712,7 @@ public final class AppCoordinator: ObservableObject {
 
         let affectedApps = apps.filter(\.enabled)
         await syncRulesToClash(suppressOfflineError: true)
+        await syncWatchdogExpectedRuleCounts()
         if !enabled {
             await closeConnectionsForApps(affectedApps)
             flushDNSNonce += 1
@@ -694,6 +732,7 @@ public final class AppCoordinator: ObservableObject {
 
         let affectedApps = apps.filter(\.enabled)
         await syncRulesToClash(suppressOfflineError: true)
+        await syncWatchdogExpectedRuleCounts()
         await closeConnectionsForApps(affectedApps)
         await syncGuardianNow(forceFlushDNS: false)
 
@@ -742,6 +781,7 @@ public final class AppCoordinator: ObservableObject {
             selectedAppID = newApp.id
             await trafficCollector?.beginReloadSuppression()
             await syncRulesToClash(suppressOfflineError: true)
+            await syncWatchdogExpectedRuleCounts()
             await closeConnectionsForApps([newApp])
             await syncGuardianNow(forceFlushDNS: false)
             await trafficCollector?.endReloadSuppression()
@@ -761,6 +801,7 @@ public final class AppCoordinator: ObservableObject {
             }
             await trafficCollector?.beginReloadSuppression()
             await syncRulesToClash(suppressOfflineError: true)
+            await syncWatchdogExpectedRuleCounts()
             if app.enabled {
                 await closeConnectionsForApps([app])
                 flushDNSNonce += 1
@@ -784,6 +825,7 @@ public final class AppCoordinator: ObservableObject {
             try await database?.setAppEnabled(id: updated.id, enabled: enabled)
             await trafficCollector?.beginReloadSuppression()
             await syncRulesToClash(suppressOfflineError: true)
+            await syncWatchdogExpectedRuleCounts()
             await closeConnectionsForApps([updated])
             if !enabled {
                 flushDNSNonce += 1
@@ -821,6 +863,7 @@ public final class AppCoordinator: ObservableObject {
             try await database?.updateExtraPaths(id: appID, extraPaths: cleaned)
             apps[idx].extraPaths = cleaned
             await syncRulesToClash(suppressOfflineError: true)
+            await syncWatchdogExpectedRuleCounts()
             await syncGuardianNow(forceFlushDNS: false)
             showNotice("已更新「\(apps[idx].name)」的扩展路径")
         } catch {
@@ -859,6 +902,15 @@ public final class AppCoordinator: ObservableObject {
 
         if needsTransitionBarrier {
             await withTransitionBarrier {
+                if modeChanged || urlChanged {
+                    await trafficCollector?.stopPolling()
+                    await trafficCollector?.resetState()
+                    await trafficCollector?.beginReloadSuppression()
+                    liveConnections = []
+                    perAppActiveCounts = [:]
+                    offRouteAppIDs = []
+                }
+
                 if modeChanged {
                     recordValidOutboundIfSafe(previousOutbound, for: previousMode)
                     // 切换客户端时立即清空旧客户端的代理节点缓存，并同步/清理规则集文件路径
@@ -889,8 +941,11 @@ public final class AppCoordinator: ObservableObject {
                 if modeChanged || urlChanged {
                     rebuildClashClient()
                     await watchdog.updateClient(clashClient)
-                    await restartTrafficCollector()
-                    await refreshProxies(silent: false, allowCrossClientFallback: false)
+                    await refreshProxiesInternal(
+                        silent: false,
+                        allowCrossClientFallback: false,
+                        restartCollectorOnRecover: false
+                    )
 
                     if modeChanged, !proxiesMap.isEmpty {
                         let resolution = SmartOutboundResolver.resolve(
@@ -904,15 +959,47 @@ public final class AppCoordinator: ObservableObject {
                             targetMode: settings.accessMode,
                             showAutoSwitchNotice: false
                         )
+                    } else if outboundChanged
+                                && !modeChanged
+                                && settings.hasConfiguredOutbound
+                                && settings.accessMode.isImplemented
+                                && clashClient != nil {
+                        let repaired = await applyOneClickRepair()
+                        if !repaired {
+                            await syncRulesToClash(suppressOfflineError: true)
+                            await syncWatchdogExpectedRuleCounts()
+                        }
+                        await closeConnectionsForApps(apps.filter(\.enabled))
                     }
-                } else if outboundChanged && !resyncClash && settings.hasConfiguredOutbound && health.coreReachable {
-                    await syncRulesToClash(suppressOfflineError: true)
-                    await closeConnectionsForApps(apps.filter(\.enabled))
-                }
 
-                if resyncClash {
-                    await syncRulesToClash(suppressOfflineError: true)
+                    if resyncClash {
+                        await syncRulesToClash(suppressOfflineError: true)
+                        await syncWatchdogExpectedRuleCounts()
+                        await closeConnectionsForApps(apps.filter(\.enabled))
+                    }
+
+                    await trafficCollector?.beginReloadSuppression()
+                    await restartTrafficCollector()
+                    await trafficCollector?.endReloadSuppression()
+                } else if outboundChanged
+                            && !modeChanged
+                            && settings.hasConfiguredOutbound
+                            && settings.accessMode.isImplemented
+                            && clashClient != nil {
+                    await trafficCollector?.beginReloadSuppression()
+                    let repaired = await applyOneClickRepair()
+                    if !repaired {
+                        await syncRulesToClash(suppressOfflineError: true)
+                        await syncWatchdogExpectedRuleCounts()
+                    }
                     await closeConnectionsForApps(apps.filter(\.enabled))
+                    await trafficCollector?.endReloadSuppression()
+                } else if resyncClash {
+                    await trafficCollector?.beginReloadSuppression()
+                    await syncRulesToClash(suppressOfflineError: true)
+                    await syncWatchdogExpectedRuleCounts()
+                    await closeConnectionsForApps(apps.filter(\.enabled))
+                    await trafficCollector?.endReloadSuppression()
                 }
             }
         } else {
@@ -954,6 +1041,7 @@ public final class AppCoordinator: ObservableObject {
                     isSmartNodeUnsafeSelection = false
                     smartNodeUnsafeReason = nil
                     await syncRulesToClash(suppressOfflineError: true)
+                    await syncWatchdogExpectedRuleCounts()
                     await syncGuardianNow(forceFlushDNS: true)
                     recomputeProtectionEvaluation()
                 case .switchTo(let newName, _, _, _):
@@ -1087,8 +1175,13 @@ public final class AppCoordinator: ObservableObject {
 
                 await watchdog.arm()
                 await watchdog.updateSettings(settings)
+                await syncWatchdogExpectedRuleCounts()
                 await closeConnectionsForApps(apps.filter(\.enabled))
-                await refreshProxies(silent: true)
+                await refreshProxiesInternal(
+                    silent: true,
+                    allowCrossClientFallback: false,
+                    restartCollectorOnRecover: !isSwitchingClient
+                )
                 recomputeProtectionEvaluation()
                 return true
             } catch {
@@ -1130,6 +1223,15 @@ public final class AppCoordinator: ObservableObject {
         )
     }
 
+    private func syncWatchdogExpectedRuleCounts() async {
+        let ruleSets = buildCurrentRuleSets()
+        let managedExpected = settings.masterEnabled ? ruleSets.managedRules.count : 0
+        let blockExpected = settings.masterEnabled && (settings.blockAllManaged || liveVPN.lineDownBlocked || isSmartNodeUnsafeSelection)
+            ? ruleSets.blockRules.count
+            : 0
+        await watchdog.updateExpectedRuleCounts(managed: managedExpected, block: blockExpected)
+    }
+
     private func syncRulesToClash(suppressOfflineError: Bool) async {
         let ruleSets = buildCurrentRuleSets()
         let outbound = settings.wgOutboundName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1165,7 +1267,7 @@ public final class AppCoordinator: ObservableObject {
                 managedProviderName: settings.ruleProviderName,
                 blockProviderName: settings.blockRuleProviderName
             )
-            if let client = clashClient, health.coreReachable {
+            if let client = clashClient {
                 await watchdog.beginConfigReload()
                 do {
                     _ = try await patcher.applyAndReload(
@@ -1175,7 +1277,15 @@ public final class AppCoordinator: ObservableObject {
                         client: client
                     )
                 } catch {
-                    if !suppressOfflineError && !Self.isOfflineClashError(error) {
+                    if Self.isOfflineClashError(error) {
+                        // Clash 离线时静默更新磁盘持久化文件，且保留原有 tun.enable 避免误关 TUN（R3）
+                        try? patcher.patchFilesOnDisk(
+                            ruleSets: ruleSets,
+                            wgOutboundName: outbound,
+                            allowLAN: settings.allowLAN,
+                            currentTUNEnabled: nil
+                        )
+                    } else if !suppressOfflineError {
                         lastErrorMessage = "同步 Clash Verge Rev 规则失败：\(error.localizedDescription)"
                     }
                 }
@@ -1354,7 +1464,7 @@ public final class AppCoordinator: ObservableObject {
 
         let effectiveMaster = settings.masterEnabled && settings.onCoreDown == .blockNetwork
         let transitionActive = isTransitionBlocking
-        let rawVPNHealthy = health.coreReachable && health.tunInterfaceActive && health.isRuleMode
+        let rawVPNHealthy = health.isVPNActive && health.isRuleMode
         let lineBlocked = liveVPN.lineDownBlocked || isSmartNodeUnsafeSelection
         let fullyHealthyRules = health.rulesValid
             && health.outboundSafety.isValid
@@ -1454,6 +1564,7 @@ public final class AppCoordinator: ObservableObject {
                 }
             }
         )
+        await syncWatchdogExpectedRuleCounts()
         await watchdog.start()
     }
 
@@ -1464,11 +1575,26 @@ public final class AppCoordinator: ObservableObject {
         isSwitchingClient = true
         defer { isSwitchingClient = false }
 
-        await withTransitionBarrier {
-            let candidates = discovery.discoverCandidates(for: newMode)
-            guard let reachable = await probeFirstReachableClient(candidates: candidates) else {
+        let oldClientStillRunning = runningClientModes().contains(settings.accessMode)
+        let candidates = discovery.discoverCandidates(for: newMode)
+        guard let reachable = await probeFirstReachableClient(candidates: candidates) else {
+            return
+        }
+        if oldClientStillRunning {
+            let targetConfig = try? await reachable.client.getConfig()
+            guard targetConfig?.tun?.enable == true else {
                 return
             }
+        }
+        guard newMode != settings.accessMode else { return }
+
+        await withTransitionBarrier {
+            await trafficCollector?.stopPolling()
+            await trafficCollector?.resetState()
+            await trafficCollector?.beginReloadSuppression()
+            liveConnections = []
+            perAppActiveCounts = [:]
+            offRouteAppIDs = []
 
             let oldMode = settings.accessMode
             if health.outboundSafety.isValid {
@@ -1498,7 +1624,6 @@ public final class AppCoordinator: ObservableObject {
             await persistSettings()
             await watchdog.updateSettings(settings)
             await watchdog.updateClient(reachable.client)
-            await restartTrafficCollector()
 
             let resolution = SmartOutboundResolver.resolve(
                 currentOutbound: settings.wgOutboundName,
@@ -1511,6 +1636,10 @@ public final class AppCoordinator: ObservableObject {
                 targetMode: newMode,
                 showAutoSwitchNotice: true
             )
+
+            await trafficCollector?.beginReloadSuppression()
+            await restartTrafficCollector()
+            await trafficCollector?.endReloadSuppression()
         }
     }
 
@@ -1549,6 +1678,7 @@ public final class AppCoordinator: ObservableObject {
             let repaired = await applyOneClickRepair()
             if !repaired {
                 await syncRulesToClash(suppressOfflineError: true)
+                await syncWatchdogExpectedRuleCounts()
             }
             await closeConnectionsForApps(apps.filter(\.enabled))
             lastErrorMessage = nil
@@ -1570,6 +1700,7 @@ public final class AppCoordinator: ObservableObject {
             await persistSettings()
             await watchdog.updateSettings(settings)
             await syncRulesToClash(suppressOfflineError: true)
+            await syncWatchdogExpectedRuleCounts()
             await closeConnectionsForApps(apps.filter(\.enabled))
             await syncGuardianNow(forceFlushDNS: false)
             recomputeProtectionEvaluation()
@@ -1612,6 +1743,7 @@ public final class AppCoordinator: ObservableObject {
                 lastErrorMessage = nil
                 await trafficCollector?.beginReloadSuppression()
                 await syncRulesToClash(suppressOfflineError: true)
+                await syncWatchdogExpectedRuleCounts()
                 await syncGuardianNow(forceFlushDNS: true)
                 await trafficCollector?.endReloadSuppression()
                 recomputeProtectionEvaluation()
@@ -1637,6 +1769,7 @@ public final class AppCoordinator: ObservableObject {
             if isSmartNodeUnsafeSelection {
                 isSmartNodeUnsafeSelection = false
                 smartNodeUnsafeReason = nil
+                await syncWatchdogExpectedRuleCounts()
             }
             await syncGuardianNow(forceFlushDNS: false)
             recomputeProtectionEvaluation()
@@ -1660,6 +1793,7 @@ public final class AppCoordinator: ObservableObject {
             let repaired = await applyOneClickRepair()
             if !repaired {
                 await syncRulesToClash(suppressOfflineError: true)
+                await syncWatchdogExpectedRuleCounts()
             }
             await closeConnectionsForApps(apps.filter(\.enabled))
         }
@@ -1683,11 +1817,13 @@ public final class AppCoordinator: ObservableObject {
         await persistSettingsSilently()
         await watchdog.updateSettings(settings)
         guard settings.masterEnabled else {
+            await syncWatchdogExpectedRuleCounts()
             recomputeProtectionEvaluation()
             return
         }
         await trafficCollector?.beginReloadSuppression()
         await syncRulesToClash(suppressOfflineError: true)
+        await syncWatchdogExpectedRuleCounts()
         await closeConnectionsForApps(apps.filter(\.enabled))
         await syncGuardianNow(forceFlushDNS: true)
         await trafficCollector?.endReloadSuppression()
@@ -1739,7 +1875,7 @@ public final class AppCoordinator: ObservableObject {
             }
         }
 
-        let currentVPNHealthy = newHealth.coreReachable && newHealth.tunInterfaceActive && newHealth.isRuleMode
+        let currentVPNHealthy = newHealth.isVPNActive && newHealth.isRuleMode
         let currentOutboundValid = newHealth.outboundSafety.isValid
         let currentLineBlocked = snapshot.lineDownBlocked || isSmartNodeUnsafeSelection
         let currentTransitionBlocking = isTransitionBlocking
@@ -1754,9 +1890,11 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func handleWatchdogBlockStateChanged(blocked: Bool, reason: String?) async {
-        _ = reason
+        liveVPN.lineDownBlocked = blocked
+        liveVPN.lineDownReason = reason
         await trafficCollector?.beginReloadSuppression()
         await syncRulesToClash(suppressOfflineError: true)
+        await syncWatchdogExpectedRuleCounts()
         if blocked {
             await closeConnectionsForApps(apps.filter(\.enabled))
         }

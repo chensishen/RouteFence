@@ -82,7 +82,7 @@ public struct MenuBarView: View {
         if coordinator.isTransitionBlocking {
             return "切换保护中"
         }
-        if coordinator.health.coreReachable && coordinator.health.tunInterfaceActive {
+        if coordinator.health.isVPNActive {
             return coordinator.health.rulesValid && coordinator.health.isRuleMode ? "VPN 在线" : "VPN 开·规则异常"
         }
         if coordinator.protectionEvaluation.isGuardianActivelyBlocking {
@@ -95,7 +95,7 @@ public struct MenuBarView: View {
         if coordinator.isTransitionBlocking {
             return .purple
         }
-        if coordinator.health.coreReachable && coordinator.health.tunInterfaceActive {
+        if coordinator.health.isVPNActive {
             return (coordinator.health.rulesValid && coordinator.health.isRuleMode) ? .green : .orange
         }
         return coordinator.protectionEvaluation.isGuardianActivelyBlocking ? .purple : .secondary

@@ -102,6 +102,9 @@ public struct DiagnosticsView: View {
     private var healthChecklistSection: some View {
         let h = coordinator.health
         let tunSummary: String = {
+            if h.coreReachable && !h.tunConfigEnabled {
+                return "当前客户端已关闭 TUN 模式（tun.enable=false）"
+            }
             if h.tunInterfaceActive {
                 let names = coordinator.liveVPN.tunInterfaces.map(\.name).joined(separator: ", ")
                 let addrs = h.tunAddresses.joined(separator: ", ")
@@ -186,7 +189,7 @@ public struct DiagnosticsView: View {
                 )
                 checklistItem(
                     title: "真实 utun 活跃",
-                    ok: h.tunInterfaceActive,
+                    ok: h.isEffectiveTUNActive,
                     detail: tunSummary
                 )
                 checklistItem(

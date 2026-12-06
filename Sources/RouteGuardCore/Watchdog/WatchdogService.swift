@@ -63,11 +63,14 @@ public actor WatchdogService {
     public typealias BlockStateChangeHandler = @Sendable (_ lineDownBlocked: Bool, _ reason: String?) async -> Void
     public typealias AutoHealHandler = @Sendable (_ reasons: [String]) async -> Void
     public typealias AlertHandler = @Sendable (AlertType, String) async -> Void
+    public typealias ProxiesUpdateHandler = @Sendable (_ proxies: [String: ClashProxyInfo]) async -> Void
+    public typealias ClientSwitchDetectedHandler = @Sendable (_ newMode: AccessMode) async -> Void
 
     public static let defaultPollIntervalNanoseconds: UInt64 = 500_000_000 // 500ms
     public static let defaultDelayProbeInterval: TimeInterval = 15.0
     public static let defaultReloadCooldownSeconds: TimeInterval = 6.0
     public static let defaultAutoHealCooldownSeconds: TimeInterval = 15.0
+    public static let defaultClientSwitchNotificationCooldownSeconds: TimeInterval = 3.0
     public static let defaultDelayTimeoutMs: Int = 5000
     public static let defaultDelayTestURLs: [String] = [
         "https://www.gstatic.com/generate_204",
@@ -80,6 +83,7 @@ public actor WatchdogService {
     public private(set) var consecutiveCoreFailures: Int = 0
     public private(set) var lineDownBlocked: Bool = false
     public private(set) var lineDownReason: String?
+    public private(set) var lastProxies: [String: ClashProxyInfo] = [:]
 
     private var clashClient: (any ClashAPIControlling)?
     private let tunInspector: TUNInspector
@@ -91,6 +95,7 @@ public actor WatchdogService {
     private let reloadCooldownSeconds: TimeInterval
     private let autoHealCooldownSeconds: TimeInterval
     private let coreProcessScanInterval: TimeInterval
+    private let clientSwitchNotificationCooldownSeconds: TimeInterval
     private let dnsFallbackCacheInterval: TimeInterval = 5.0
     private let delayTimeoutMs: Int
     private let delayTestURLs: [String]
@@ -100,6 +105,8 @@ public actor WatchdogService {
     private var lastDelayProbeAt: Date?
     private var lastAutoHealAt: Date?
     private var lastCoreProcessScanAt: Date?
+    private var lastSwitchNotificationAt: Date?
+    private var lastSwitchNotifiedMode: AccessMode?
     private var lastDNSFallbackReadAt: Date?
     private var cachedDNSFallback: ClashDNSConfig?
     private var consecutiveProxiesFetchFailures: Int = 0
@@ -115,6 +122,8 @@ public actor WatchdogService {
     private var onBlockStateChanged: BlockStateChangeHandler?
     private var onAutoHealNeeded: AutoHealHandler?
     private var onAlert: AlertHandler?
+    private var onProxiesUpdated: ProxiesUpdateHandler?
+    private var onRunningClientSwitchDetected: ClientSwitchDetectedHandler?
 
     /// R5：重开 `RouteGuard.app` 时若已配置专属出站，则自动处于武装监控态，不因内存 `armed` 复位而丢失看门狗
     public var effectiveArmed: Bool {
@@ -132,12 +141,15 @@ public actor WatchdogService {
         reloadCooldownSeconds: TimeInterval = WatchdogService.defaultReloadCooldownSeconds,
         autoHealCooldownSeconds: TimeInterval = WatchdogService.defaultAutoHealCooldownSeconds,
         coreProcessScanInterval: TimeInterval = 2.0,
+        clientSwitchNotificationCooldownSeconds: TimeInterval = WatchdogService.defaultClientSwitchNotificationCooldownSeconds,
         delayTimeoutMs: Int = WatchdogService.defaultDelayTimeoutMs,
         delayTestURLs: [String] = WatchdogService.defaultDelayTestURLs,
         onHealthUpdated: HealthUpdateHandler? = nil,
         onBlockStateChanged: BlockStateChangeHandler? = nil,
         onAutoHealNeeded: AutoHealHandler? = nil,
-        onAlert: AlertHandler? = nil
+        onAlert: AlertHandler? = nil,
+        onProxiesUpdated: ProxiesUpdateHandler? = nil,
+        onRunningClientSwitchDetected: ClientSwitchDetectedHandler? = nil
     ) {
         self.settings = settings
         self.clashClient = clashClient
@@ -149,12 +161,15 @@ public actor WatchdogService {
         self.reloadCooldownSeconds = reloadCooldownSeconds
         self.autoHealCooldownSeconds = autoHealCooldownSeconds
         self.coreProcessScanInterval = coreProcessScanInterval
+        self.clientSwitchNotificationCooldownSeconds = clientSwitchNotificationCooldownSeconds
         self.delayTimeoutMs = delayTimeoutMs
         self.delayTestURLs = delayTestURLs.isEmpty ? Self.defaultDelayTestURLs : delayTestURLs
         self.onHealthUpdated = onHealthUpdated
         self.onBlockStateChanged = onBlockStateChanged
         self.onAutoHealNeeded = onAutoHealNeeded
         self.onAlert = onAlert
+        self.onProxiesUpdated = onProxiesUpdated
+        self.onRunningClientSwitchDetected = onRunningClientSwitchDetected
     }
 
     // MARK: - Lifecycle & Configuration
@@ -168,10 +183,20 @@ public actor WatchdogService {
     }
 
     public func updateSettings(_ newSettings: AppSettings) {
-        if self.settings.accessMode != newSettings.accessMode {
+        let modeChanged = self.settings.accessMode != newSettings.accessMode
+        let outboundChanged = self.settings.wgOutboundName != newSettings.wgOutboundName
+            || self.settings.hasConfiguredOutbound != newSettings.hasConfiguredOutbound
+
+        if modeChanged {
             lastDNSFallbackReadAt = nil
             cachedDNSFallback = nil
+            lastSwitchNotificationAt = nil
+            lastSwitchNotifiedMode = nil
         }
+        if modeChanged || outboundChanged {
+            consecutiveProxiesFetchFailures = 0
+        }
+
         self.settings = newSettings
         if !newSettings.masterEnabled && lineDownBlocked {
             lineDownBlocked = false
@@ -181,18 +206,60 @@ public actor WatchdogService {
 
     public func updateClient(_ newClient: (any ClashAPIControlling)?) {
         self.clashClient = newClient
+        self.lastProxies = [:]
+        self.lastSwitchNotificationAt = nil
+        self.lastSwitchNotifiedMode = nil
+        self.consecutiveProxiesFetchFailures = 0
     }
 
     public func setHandlers(
         onHealthUpdated: HealthUpdateHandler? = nil,
         onBlockStateChanged: BlockStateChangeHandler? = nil,
         onAutoHealNeeded: AutoHealHandler? = nil,
-        onAlert: AlertHandler? = nil
+        onAlert: AlertHandler? = nil,
+        onProxiesUpdated: ProxiesUpdateHandler? = nil,
+        onRunningClientSwitchDetected: ClientSwitchDetectedHandler? = nil
     ) {
         if let onHealthUpdated { self.onHealthUpdated = onHealthUpdated }
         if let onBlockStateChanged { self.onBlockStateChanged = onBlockStateChanged }
         if let onAutoHealNeeded { self.onAutoHealNeeded = onAutoHealNeeded }
         if let onAlert { self.onAlert = onAlert }
+        if let onProxiesUpdated { self.onProxiesUpdated = onProxiesUpdated }
+        if let onRunningClientSwitchDetected { self.onRunningClientSwitchDetected = onRunningClientSwitchDetected }
+    }
+
+    /// 检测用户是否已关闭当前选定客户端并启动了另一个受支持的 Clash 客户端（FlClash ↔ Clash Verge Rev）
+    /// - 仅在 `currentMode` 为 `.flClashController` 或 `.vergeController`、当前客户端无运行内核、
+    ///   且有且仅有另一个受支持客户端正在运行时才建议切换（双开时保留用户意图，绝不误切）
+    public static func detectActiveClientSwitch(
+        currentMode: AccessMode,
+        coreProcesses: [CoreProcessInfo]
+    ) -> AccessMode? {
+        guard currentMode == .flClashController || currentMode == .vergeController else {
+            return nil
+        }
+
+        var runningModes = Set<AccessMode>()
+        for process in coreProcesses {
+            switch process.clientKind {
+            case .flClash:
+                runningModes.insert(.flClashController)
+            case .clashVerge:
+                runningModes.insert(.vergeController)
+            case .mihomo, .routeGuardEmbedded:
+                break
+            }
+        }
+
+        guard !runningModes.contains(currentMode) else {
+            return nil
+        }
+
+        let otherModes = runningModes.filter { $0 != currentMode }
+        guard otherModes.count == 1, let targetMode = otherModes.first else {
+            return nil
+        }
+        return targetMode
     }
 
     public func start() {
@@ -279,6 +346,7 @@ public actor WatchdogService {
             health.checkedAt = now
             let snapshot = liveVPNStatus()
             await onHealthUpdated?(health, snapshot)
+            await notifyRunningClientSwitchIfNeeded(now: now)
             return health
         }
 
@@ -356,6 +424,7 @@ public actor WatchdogService {
             ruleIssues.append("读取 Clash 规则集 provider 失败：\(error.localizedDescription)")
         }
 
+        var updatedProxiesSnapshot: [String: ClashProxyInfo]?
         do {
             let proxiesResp = try await client.getProxies()
             consecutiveProxiesFetchFailures = 0
@@ -363,6 +432,10 @@ public actor WatchdogService {
                 outboundName: settings.wgOutboundName,
                 proxies: proxiesResp.proxies
             )
+            if proxiesResp.proxies != lastProxies {
+                lastProxies = proxiesResp.proxies
+                updatedProxiesSnapshot = proxiesResp.proxies
+            }
         } catch {
             consecutiveProxiesFetchFailures += 1
             if !settings.hasConfiguredOutbound {
@@ -380,7 +453,6 @@ public actor WatchdogService {
         await updateLineDownBlockState(
             outboundSafety: outboundSafety,
             client: client,
-            tunActive: tunActive,
             inReloadSuppression: inReloadSuppression
         )
 
@@ -455,6 +527,10 @@ public actor WatchdogService {
 
         let snapshot = liveVPNStatus()
         await onHealthUpdated?(newHealth, snapshot)
+        if let updatedProxiesSnapshot {
+            await onProxiesUpdated?(updatedProxiesSnapshot)
+        }
+        await notifyRunningClientSwitchIfNeeded(now: now)
         return newHealth
     }
 
@@ -466,6 +542,11 @@ public actor WatchdogService {
         inReloadSuppression: Bool,
         now: Date
     ) async -> HealthStatus {
+        if lastCoreProcessScanAt != now {
+            lastExternalCoreProcesses = coreMonitor.detectCoreProcesses(includeEmbedded: false)
+            lastCoreProcessScanAt = now
+        }
+
         if !inReloadSuppression {
             consecutiveCoreFailures += 1
         }
@@ -500,7 +581,29 @@ public actor WatchdogService {
 
         let snapshot = liveVPNStatus()
         await onHealthUpdated?(health, snapshot)
+        await notifyRunningClientSwitchIfNeeded(now: now)
         return health
+    }
+
+    private func notifyRunningClientSwitchIfNeeded(now: Date) async {
+        guard let onRunningClientSwitchDetected else { return }
+        guard let detectedMode = Self.detectActiveClientSwitch(
+            currentMode: settings.accessMode,
+            coreProcesses: lastExternalCoreProcesses
+        ) else {
+            return
+        }
+
+        if let lastNotifiedMode = lastSwitchNotifiedMode,
+           lastNotifiedMode == detectedMode,
+           let lastAt = lastSwitchNotificationAt,
+           now.timeIntervalSince(lastAt) < clientSwitchNotificationCooldownSeconds {
+            return
+        }
+
+        lastSwitchNotifiedMode = detectedMode
+        lastSwitchNotificationAt = now
+        await onRunningClientSwitchDetected(detectedMode)
     }
 
     private func readCachedDNSFallback(now: Date) -> ClashDNSConfig? {
@@ -518,7 +621,6 @@ public actor WatchdogService {
     private func updateLineDownBlockState(
         outboundSafety: OutboundSafetyStatus,
         client: any ClashAPIControlling,
-        tunActive: Bool,
         inReloadSuppression: Bool
     ) async {
         guard settings.masterEnabled, !settings.blockAllManaged, settings.hasConfiguredOutbound else {
@@ -533,8 +635,16 @@ public actor WatchdogService {
 
         let shouldBlock = ProtectionEvaluator.shouldTriggerLineDownBlock(outboundSafety: outboundSafety)
         if shouldBlock {
-            // 重载抑制窗口内不新触发自动阻断，防止热重载瞬间引发误断网和 off_route 告警风暴
-            if inReloadSuppression && !lineDownBlocked {
+            let isExplicitlyUnsafeOutbound: Bool
+            switch outboundSafety {
+            case .strategyGroup, .builtInNonProxy:
+                isExplicitlyUnsafeOutbound = true
+            case .validProxyLeaf, .notConfigured, .missing:
+                isExplicitlyUnsafeOutbound = false
+            }
+
+            // 重载抑制窗口内仅豁免瞬时缺失（.missing），策略组或内建直连/阻断节点必须立即触发阻断
+            if inReloadSuppression && !lineDownBlocked && !isExplicitlyUnsafeOutbound {
                 return
             }
             let reason = outboundSafety.summary
@@ -544,9 +654,7 @@ public actor WatchdogService {
 
             if transitioned {
                 await emitAlertOnce(.outboundFallback, detail: reason)
-                if tunActive {
-                    try? await client.closeAllConnections()
-                }
+                try? await client.closeAllConnections()
                 await onBlockStateChanged?(true, reason)
             }
         } else {

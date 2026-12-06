@@ -120,6 +120,8 @@ private actor EventRecorder {
     var blockEvents: [(Bool, String?)] = []
     var autoHealEvents: [[String]] = []
     var alerts: [(AlertType, String)] = []
+    var proxySnapshots: [[String: ClashProxyInfo]] = []
+    var detectedClientSwitches: [AccessMode] = []
 
     func recordBlock(_ blocked: Bool, _ reason: String?) {
         blockEvents.append((blocked, reason))
@@ -131,6 +133,14 @@ private actor EventRecorder {
 
     func recordAlert(_ type: AlertType, _ detail: String) {
         alerts.append((type, detail))
+    }
+
+    func recordProxies(_ proxies: [String: ClashProxyInfo]) {
+        proxySnapshots.append(proxies)
+    }
+
+    func recordClientSwitch(_ mode: AccessMode) {
+        detectedClientSwitches.append(mode)
     }
 }
 
@@ -505,6 +515,241 @@ struct WatchdogLineHealthTests {
         #expect(recovered.outboundSafety == .validProxyLeaf)
         #expect(await watchdog.lineDownBlocked == false)
         #expect(await recorder.blockEvents.count == 2)
+    }
+
+    @Test("W6C: onProxiesUpdated fires on initial load and PROXY.now switch, but skips unchanged polls")
+    func proxiesUpdatedDetectsInitialLoadAndNowChangeWithoutRedundantFires() async {
+        let mockClient = MockWatchdogClashClient()
+        let initialProxies: [String: ClashProxyInfo] = [
+            "PROXY": ClashProxyInfo(
+                name: "PROXY",
+                type: "Selector",
+                now: "US-Oregon-WG",
+                all: ["US-Oregon-WG", "US-Oregon-Reality"]
+            ),
+            "US-Oregon-WG": ClashProxyInfo(name: "US-Oregon-WG", type: "WireGuard"),
+            "US-Oregon-Reality": ClashProxyInfo(name: "US-Oregon-Reality", type: "Vless"),
+            "DIRECT": ClashProxyInfo(name: "DIRECT", type: "Direct"),
+            "REJECT": ClashProxyInfo(name: "REJECT", type: "Reject")
+        ]
+        await mockClient.setProxies(initialProxies)
+
+        let recorder = EventRecorder()
+        let watchdog = WatchdogService(
+            settings: makeSettings(outbound: "US-Oregon-WG"),
+            clashClient: mockClient,
+            tunInspector: { [TUNInterfaceInspector.TUNInterfaceInfo(name: "utun5", addresses: ["198.18.0.1"])] },
+            coreMonitor: CoreProcessMonitor { _, _ in "" },
+            onProxiesUpdated: { proxies in await recorder.recordProxies(proxies) }
+        )
+
+        let t0 = Date(timeIntervalSince1970: 8000)
+
+        // 1. Initial load fires onProxiesUpdated and updates lastProxies
+        _ = await watchdog.pollOnce(now: t0)
+        #expect(await recorder.proxySnapshots.count == 1)
+        #expect(await recorder.proxySnapshots.last?["PROXY"]?.now == "US-Oregon-WG")
+        #expect(await watchdog.lastProxies["PROXY"]?.now == "US-Oregon-WG")
+
+        // 2. Unchanged /proxies MUST NOT fire redundantly
+        _ = await watchdog.pollOnce(now: t0.addingTimeInterval(0.5))
+        _ = await watchdog.pollOnce(now: t0.addingTimeInterval(1.0))
+        #expect(await recorder.proxySnapshots.count == 1)
+
+        // 3. Switching PROXY.now immediately fires onProxiesUpdated on the very next poll
+        var switchedProxies = initialProxies
+        switchedProxies["PROXY"] = ClashProxyInfo(
+            name: "PROXY",
+            type: "Selector",
+            now: "US-Oregon-Reality",
+            all: ["US-Oregon-WG", "US-Oregon-Reality"]
+        )
+        await mockClient.setProxies(switchedProxies)
+
+        _ = await watchdog.pollOnce(now: t0.addingTimeInterval(1.5))
+        #expect(await recorder.proxySnapshots.count == 2)
+        #expect(await recorder.proxySnapshots.last?["PROXY"]?.now == "US-Oregon-Reality")
+        #expect(await watchdog.lastProxies["PROXY"]?.now == "US-Oregon-Reality")
+
+        // 4. Subsequent unchanged poll does not fire again
+        _ = await watchdog.pollOnce(now: t0.addingTimeInterval(2.0))
+        #expect(await recorder.proxySnapshots.count == 2)
+    }
+
+    @Test("W6C: onRunningClientSwitchDetected detects FlClash <-> Clash Verge switch and preserves active client intent")
+    func runningClientSwitchDetectionBidirectionalAndRateLimited() async {
+        // Pure helper coverage
+        let flClashProc = CoreProcessInfo(
+            pid: 101,
+            command: "/Applications/FlClash.app/Contents/MacOS/FlClashCore -f /tmp/config.yaml",
+            clientKind: .flClash
+        )
+        let vergeProc = CoreProcessInfo(
+            pid: 202,
+            command: "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo -u /var/run/verge.sock",
+            clientKind: .clashVerge
+        )
+        let embeddedProc = CoreProcessInfo(
+            pid: 303,
+            command: "/Library/Application Support/RouteGuard/embedded/mihomo -f /var/run/routeguard-guardian/guard-mihomo-active.yaml",
+            clientKind: .routeGuardEmbedded
+        )
+
+        #expect(WatchdogService.detectActiveClientSwitch(currentMode: .flClashController, coreProcesses: [vergeProc]) == .vergeController)
+        #expect(WatchdogService.detectActiveClientSwitch(currentMode: .vergeController, coreProcesses: [flClashProc]) == .flClashController)
+        #expect(WatchdogService.detectActiveClientSwitch(currentMode: .flClashController, coreProcesses: [flClashProc, vergeProc]) == nil)
+        #expect(WatchdogService.detectActiveClientSwitch(currentMode: .vergeController, coreProcesses: [flClashProc, vergeProc]) == nil)
+        #expect(WatchdogService.detectActiveClientSwitch(currentMode: .flClashController, coreProcesses: [embeddedProc]) == nil)
+        #expect(WatchdogService.detectActiveClientSwitch(currentMode: .standaloneCore, coreProcesses: [vergeProc]) == nil)
+
+        // End-to-end WatchdogService test with mutable PS snapshot
+        final class MutablePSBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var output: String
+            init(_ initial: String) { self.output = initial }
+            func get() -> String {
+                lock.lock()
+                defer { lock.unlock() }
+                return output
+            }
+            func set(_ value: String) {
+                lock.lock()
+                defer { lock.unlock() }
+                output = value
+            }
+        }
+
+        let psBox = MutablePSBox("""
+          101 /Applications/FlClash.app/Contents/MacOS/FlClashCore -f /Users/test/config.yaml
+          202 /Applications/Clash Verge.app/Contents/MacOS/verge-mihomo -u /var/run/clash-verge-service/users/501/verge-mihomo.sock
+        """)
+
+        let mockClient = MockWatchdogClashClient()
+        let recorder = EventRecorder()
+        var settings = makeSettings(outbound: "US-Oregon-WG")
+        settings.accessMode = .flClashController
+
+        let watchdog = WatchdogService(
+            settings: settings,
+            clashClient: mockClient,
+            tunInspector: { [TUNInterfaceInspector.TUNInterfaceInfo(name: "utun5", addresses: ["198.18.0.1"])] },
+            coreMonitor: CoreProcessMonitor { _, _ in psBox.get() },
+            coreProcessScanInterval: 2.0,
+            clientSwitchNotificationCooldownSeconds: 3.0,
+            onRunningClientSwitchDetected: { mode in await recorder.recordClientSwitch(mode) }
+        )
+
+        let t0 = Date(timeIntervalSince1970: 9000)
+
+        // 1. Both FlClash & Verge running + FlClash unreachable -> MUST NOT fire because configured FlClash core is still running!
+        await mockClient.setConfigError(ClashAPIError.networkError("connection refused"))
+        _ = await watchdog.pollOnce(now: t0)
+        _ = await watchdog.pollOnce(now: t0.addingTimeInterval(0.5))
+        #expect(await recorder.detectedClientSwitches.isEmpty)
+
+        // 2. FlClash quits, only verge-mihomo remains -> fires .vergeController immediately (even within 2s process scan interval!)
+        psBox.set("""
+          202 /Applications/Clash Verge.app/Contents/MacOS/verge-mihomo -u /var/run/clash-verge-service/users/501/verge-mihomo.sock
+        """)
+        _ = await watchdog.pollOnce(now: t0.addingTimeInterval(1.0))
+        #expect(await recorder.detectedClientSwitches == [.vergeController])
+
+        // 3. Rate-limited within 3-second cooldown for the same target mode
+        _ = await watchdog.pollOnce(now: t0.addingTimeInterval(2.0))
+        #expect(await recorder.detectedClientSwitches == [.vergeController])
+
+        // 4. Fires again once 3-second cooldown expires
+        _ = await watchdog.pollOnce(now: t0.addingTimeInterval(4.1))
+        #expect(await recorder.detectedClientSwitches == [.vergeController, .vergeController])
+
+        // 5. Switch settings to .vergeController (resets cooldown), then Verge quits & FlClash starts -> fires .flClashController!
+        settings.accessMode = .vergeController
+        await watchdog.updateSettings(settings)
+        psBox.set("""
+          101 /Applications/FlClash.app/Contents/MacOS/FlClashCore -f /Users/test/config.yaml
+        """)
+        _ = await watchdog.pollOnce(now: t0.addingTimeInterval(4.6))
+        #expect(await recorder.detectedClientSwitches == [.vergeController, .vergeController, .flClashController])
+    }
+
+    @Test("W6C: updateClient resets lastProxies so switching client immediately emits fresh proxy snapshot")
+    func updateClientResetsLastProxiesAndEmitsFreshSnapshot() async {
+        let clientA = MockWatchdogClashClient()
+        let clientB = MockWatchdogClashClient()
+        let sharedProxies: [String: ClashProxyInfo] = [
+            "PROXY": ClashProxyInfo(name: "PROXY", type: "Selector", now: "US-Oregon-WG", all: ["US-Oregon-WG"]),
+            "US-Oregon-WG": ClashProxyInfo(name: "US-Oregon-WG", type: "WireGuard"),
+            "DIRECT": ClashProxyInfo(name: "DIRECT", type: "Direct")
+        ]
+        await clientA.setProxies(sharedProxies)
+        await clientB.setProxies(sharedProxies)
+
+        let recorder = EventRecorder()
+        let watchdog = WatchdogService(
+            settings: makeSettings(outbound: "US-Oregon-WG"),
+            clashClient: clientA,
+            tunInspector: { [TUNInterfaceInspector.TUNInterfaceInfo(name: "utun5", addresses: ["198.18.0.1"])] },
+            coreMonitor: CoreProcessMonitor { _, _ in "" },
+            onProxiesUpdated: { proxies in await recorder.recordProxies(proxies) }
+        )
+
+        let t0 = Date(timeIntervalSince1970: 9500)
+        _ = await watchdog.pollOnce(now: t0)
+        #expect(await recorder.proxySnapshots.count == 1)
+
+        // Same client, unchanged proxies -> no redundant emission
+        _ = await watchdog.pollOnce(now: t0.addingTimeInterval(0.5))
+        #expect(await recorder.proxySnapshots.count == 1)
+
+        // Switching to clientB resets lastProxies -> emits immediately on next poll even with identical proxy names
+        await watchdog.updateClient(clientB)
+        #expect(await watchdog.lastProxies.isEmpty)
+
+        _ = await watchdog.pollOnce(now: t0.addingTimeInterval(1.0))
+        #expect(await recorder.proxySnapshots.count == 2)
+        #expect(await watchdog.lastProxies == sharedProxies)
+    }
+
+    @Test("W6C: Explicit unsafe outbound blocks immediately during reload, and updateSettings resets stale proxy error counter")
+    func failClosedOutboundAndUpdateSettingsResetsStaleErrors() async {
+        let mockClient = MockWatchdogClashClient()
+        let recorder = EventRecorder()
+        let watchdog = WatchdogService(
+            settings: makeSettings(outbound: "US-Oregon-WG"),
+            clashClient: mockClient,
+            tunInspector: { [TUNInterfaceInspector.TUNInterfaceInfo(name: "utun5", addresses: ["198.18.0.1"])] },
+            coreMonitor: CoreProcessMonitor { _, _ in "" },
+            onBlockStateChanged: { blocked, reason in await recorder.recordBlock(blocked, reason) },
+            onAlert: { type, detail in await recorder.recordAlert(type, detail) }
+        )
+
+        let t0 = Date(timeIntervalSince1970: 9800)
+
+        // 1. Healthy baseline
+        let h0 = await watchdog.pollOnce(now: t0)
+        #expect(h0.outboundSafety == .validProxyLeaf)
+
+        // 2. One transient /proxies error, then user changes outbound -> stale failure counter resets
+        await mockClient.setProxiesError(ClashAPIError.timeout)
+        _ = await watchdog.pollOnce(now: t0.addingTimeInterval(0.5))
+        #expect(await watchdog.lineDownBlocked == false)
+
+        await watchdog.updateSettings(makeSettings(outbound: "US-Reality"))
+        // First transient error after updateSettings must NOT combine with the stale error from the old outbound
+        let afterSwitch1Fail = await watchdog.pollOnce(now: t0.addingTimeInterval(1.0))
+        #expect(afterSwitch1Fail.outboundSafety == .validProxyLeaf)
+        #expect(await watchdog.lineDownBlocked == false)
+
+        // 3. Even inside reload suppression, an explicitly unsafe strategy group MUST block immediately!
+        await mockClient.setProxiesError(nil)
+        await watchdog.beginConfigReload(now: t0.addingTimeInterval(1.5))
+        await watchdog.updateSettings(makeSettings(outbound: "SelectorGroup"))
+        let unsafeDuringReload = await watchdog.pollOnce(now: t0.addingTimeInterval(2.0))
+        #expect(!unsafeDuringReload.outboundSafety.isValid)
+        #expect(await watchdog.lineDownBlocked == true)
+        #expect(await mockClient.closeAllConnectionsCount == 1)
+        #expect(await recorder.blockEvents.last?.0 == true)
+        #expect((await recorder.alerts).contains { $0.0 == .outboundFallback })
     }
 
     @Test("CoreProcessMonitor distinguishes external Clash cores from embedded RouteGuard mihomo")

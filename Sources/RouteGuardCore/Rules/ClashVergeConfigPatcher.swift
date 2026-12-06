@@ -255,14 +255,14 @@ public struct ClashVergeConfigPatcher: Sendable {
             throw ConfigPatchError.missingOutboundName
         }
 
-        // 查询运行中 TUN 状态，确保重载不会意外开关 TUN
-        let resolvedTUNEnabled: Bool
+        // 查询运行中 TUN 状态，确保重载不会意外开关 TUN；若获取失败则保持 nil，保留 clash-verge.yaml 原有 tun.enable
+        let resolvedTUNEnabled: Bool?
         if let explicit = currentTUNEnabled {
             resolvedTUNEnabled = explicit
         } else if let runningConfig = try? await client.getConfig(), let tunEnable = runningConfig.tun?.enable {
             resolvedTUNEnabled = tunEnable
         } else {
-            resolvedTUNEnabled = false
+            resolvedTUNEnabled = nil
         }
 
         try patchFilesOnDisk(
@@ -272,12 +272,22 @@ public struct ClashVergeConfigPatcher: Sendable {
             currentTUNEnabled: resolvedTUNEnabled
         )
 
+        let alignedTUNEnabled: Bool
+        if let resolvedTUNEnabled {
+            alignedTUNEnabled = resolvedTUNEnabled
+        } else if let patchedRuntimeYAML = try? String(contentsOf: runtimeConfigURL, encoding: .utf8),
+                  let diskTUNEnabled = Self.readTUNEnableFromYAML(patchedRuntimeYAML) {
+            alignedTUNEnabled = diskTUNEnabled
+        } else {
+            alignedTUNEnabled = false
+        }
+
         // Clash Verge Rev 必须使用 force=false 重载，避免重置 Service Mode TUN / 状态
         try await client.reloadConfig(path: runtimeConfigURL.path, force: false)
 
-        // 重载后执行置顶规则校验
+        // 重载后执行置顶规则顺序与规则集 provider 条数校验
         let rulesResponse = try await client.getRules()
-        let validation = ClashRuleValidator.validateRuleOrder(
+        var validation = ClashRuleValidator.validateRuleOrder(
             rules: rulesResponse.rules,
             blockProviderName: blockProviderName,
             managedProviderName: managedProviderName,
@@ -285,12 +295,40 @@ public struct ClashVergeConfigPatcher: Sendable {
             allowLAN: allowLAN
         )
 
+        if let providersResponse = try? await client.getRuleProviders() {
+            if let managedProvider = providersResponse.providers[managedProviderName] {
+                let actualCount = managedProvider.ruleCount ?? ruleSets.managedRules.count
+                if actualCount < ruleSets.managedRules.count {
+                    validation.isValid = false
+                    validation.issues.append(
+                        "围栏规则集 \(managedProviderName) 重载后规则数不足（当前 \(actualCount)，预期至少 \(ruleSets.managedRules.count)）"
+                    )
+                }
+            } else {
+                validation.isValid = false
+                validation.issues.append("缺少围栏规则集 provider：\(managedProviderName)")
+            }
+
+            if let blockProvider = providersResponse.providers[blockProviderName] {
+                let actualBlockCount = blockProvider.ruleCount ?? ruleSets.blockRules.count
+                if actualBlockCount < ruleSets.blockRules.count {
+                    validation.isValid = false
+                    validation.issues.append(
+                        "阻断规则集 \(blockProviderName) 重载后规则数不足（当前 \(actualBlockCount)，预期至少 \(ruleSets.blockRules.count)）"
+                    )
+                }
+            } else {
+                validation.isValid = false
+                validation.issues.append("缺少阻断规则集 provider：\(blockProviderName)")
+            }
+        }
+
         return ClashVergePatchResult(
             mergeYAMLURL: mergeYAMLURL,
             scriptJSURL: scriptJSURL,
             dnsConfigURL: dnsConfigURL,
             runtimeConfigURL: runtimeConfigURL,
-            alignedTUNEnabled: resolvedTUNEnabled,
+            alignedTUNEnabled: alignedTUNEnabled,
             ruleValidation: validation
         )
     }
@@ -529,6 +567,26 @@ public struct ClashVergeConfigPatcher: Sendable {
         let typeUpper = parts[0].uppercased()
         guard typeUpper == "RULE-SET" || typeUpper == "RULESET" else { return false }
         return parts[1] == managedProviderName || parts[1] == blockProviderName
+    }
+
+    private static func readTUNEnableFromYAML(_ yaml: String) -> Bool? {
+        let lines = YAMLConfigEditor.splitLines(yaml)
+        guard let range = YAMLConfigEditor.findTopLevelSectionRange(key: "tun", in: lines) else {
+            return nil
+        }
+        let body = lines[(range.lowerBound + 1)..<range.upperBound]
+        let childIndent = body.first(where: { !YAMLConfigEditor.isBlankOrComment($0) }).map(YAMLConfigEditor.leadingSpaces) ?? 2
+        for line in body {
+            guard YAMLConfigEditor.mappingKey(of: line, expectedIndent: childIndent) == "enable",
+                  let colonIdx = line.firstIndex(of: ":") else {
+                continue
+            }
+            let rawValue = String(line[line.index(after: colonIdx)...])
+            let normalized = ClashConfigDiscovery.parseYAMLScalarValue(rawValue).lowercased()
+            if normalized == "true" { return true }
+            if normalized == "false" { return false }
+        }
+        return nil
     }
 
     private static func yamlDeclaresProxySchema(_ yaml: String) -> Bool {

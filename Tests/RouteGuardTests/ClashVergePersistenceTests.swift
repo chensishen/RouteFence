@@ -200,6 +200,9 @@ struct ClashVergePersistenceTests {
         try initialDNS.write(to: patcher.dnsConfigURL, atomically: true, encoding: .utf8)
         try initialRuntime.write(to: patcher.runtimeConfigURL, atomically: true, encoding: .utf8)
 
+        let app1 = ManagedApp(name: "Discord", bundleID: "com.hnc.Discord", bundlePath: "/Applications/Discord.app")
+        let sets1 = RuleGenerator.generate(apps: [app1], masterEnabled: true, blockAllManaged: false)
+
         let mock = MockClashController(
             config: ClashConfig(mode: "rule", tun: ClashTUNConfig(enable: true)),
             rules: [
@@ -207,11 +210,12 @@ struct ClashVergePersistenceTests {
                 ClashRule(type: "RULE-SET", payload: "managed-apps-block", proxy: "REJECT"),
                 ClashRule(type: "RULE-SET", payload: "managed-apps", proxy: "US-WG"),
                 ClashRule(type: "MATCH", payload: "", proxy: "DIRECT")
+            ],
+            ruleProviders: [
+                "managed-apps-block": ClashRuleProvider(name: "managed-apps-block", behavior: "classical", ruleCount: sets1.blockRules.count),
+                "managed-apps": ClashRuleProvider(name: "managed-apps", behavior: "classical", ruleCount: sets1.managedRules.count)
             ]
         )
-
-        let app1 = ManagedApp(name: "Discord", bundleID: "com.hnc.Discord", bundlePath: "/Applications/Discord.app")
-        let sets1 = RuleGenerator.generate(apps: [app1], masterEnabled: true, blockAllManaged: false)
 
         let result1 = try await patcher.applyAndReload(
             ruleSets: sets1,
@@ -540,5 +544,126 @@ struct ClashVergePersistenceTests {
             currentTUNEnabled: true
         )
         #expect(patchedPresent.contains("- RULE-SET,managed-apps,AWS-EU-North-WG"))
+    }
+
+    @Test("W8A: applyAndReload preserves tun.enable on transient getConfig failure, validates reloaded ruleCount, and allows Verge Service Mode helper path")
+    func applyAndReloadPreservesTUNAndValidatesProviderRuleCount() async throws {
+        actor VergeHardeningMockClient: ClashAPIControlling {
+            var getConfigError: Error?
+            var rules: [ClashRule]
+            var providers: [String: ClashRuleProvider]
+
+            init(getConfigError: Error?, rules: [ClashRule], providers: [String: ClashRuleProvider]) {
+                self.getConfigError = getConfigError
+                self.rules = rules
+                self.providers = providers
+            }
+
+            func setProviders(_ providers: [String: ClashRuleProvider]) {
+                self.providers = providers
+            }
+
+            func getConfig() async throws -> ClashConfig {
+                if let getConfigError { throw getConfigError }
+                return ClashConfig(mode: "rule", tun: ClashTUNConfig(enable: true))
+            }
+
+            func reloadConfig(path: String, force: Bool) async throws {}
+            func patchConfig(_ body: [String: AnyCodableValue]) async throws {}
+            func getRules() async throws -> ClashRulesResponse { ClashRulesResponse(rules: rules) }
+            func getRuleProviders() async throws -> ClashRuleProvidersResponse { ClashRuleProvidersResponse(providers: providers) }
+            func updateRuleProvider(name: String) async throws {}
+            func getProxies() async throws -> ClashProxiesResponse { ClashProxiesResponse(proxies: [:]) }
+            func measureProxyDelay(name: String, testURL: String, timeoutMs: Int) async throws -> Int { 20 }
+            func getConnections() async throws -> ClashConnectionsSnapshot { ClashConnectionsSnapshot(connections: []) }
+            func closeConnection(id: String) async throws {}
+            func closeAllConnections() async throws {}
+        }
+
+        let vergeDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("routeguard-verge-w8a-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: vergeDir) }
+
+        let patcher = ClashVergeConfigPatcher(vergeDir: vergeDir)
+        try FileManager.default.createDirectory(at: patcher.profilesDirectory, withIntermediateDirectories: true)
+
+        let initialRuntime = """
+        mode: rule
+        tun:
+          enable: true
+          stack: gvisor
+          auto-route: true
+        rules:
+          - MATCH,DIRECT
+        """
+        try initialRuntime.write(to: patcher.runtimeConfigURL, atomically: true, encoding: .utf8)
+
+        let chrome = ManagedApp(name: "Google Chrome", bundleID: "com.google.Chrome", bundlePath: "/Applications/Google Chrome.app")
+        let sets = RuleGenerator.generate(apps: [chrome], masterEnabled: true, blockAllManaged: false)
+        #expect(sets.managedRules.count >= 2)
+
+        let mock = VergeHardeningMockClient(
+            getConfigError: ClashAPIError.timeout,
+            rules: [
+                ClashRule(type: "RULE-SET", payload: "managed-apps-block", proxy: "REJECT"),
+                ClashRule(type: "RULE-SET", payload: "managed-apps", proxy: "US-WG"),
+                ClashRule(type: "MATCH", payload: "", proxy: "DIRECT")
+            ],
+            providers: [
+                "managed-apps-block": ClashRuleProvider(name: "managed-apps-block", behavior: "classical", ruleCount: sets.blockRules.count),
+                "managed-apps": ClashRuleProvider(name: "managed-apps", behavior: "classical", ruleCount: sets.managedRules.count)
+            ]
+        )
+
+        // 1. Transient getConfig() failure must preserve tun.enable: true on disk (NOT overwrite to false!)
+        let preservedResult = try await patcher.applyAndReload(
+            ruleSets: sets,
+            wgOutboundName: "US-WG",
+            allowLAN: false,
+            currentTUNEnabled: nil,
+            client: mock
+        )
+        #expect(preservedResult.alignedTUNEnabled == true)
+        #expect(preservedResult.ruleValidation.isValid == true)
+        let runtimeAfter = try String(contentsOf: patcher.runtimeConfigURL, encoding: .utf8)
+        #expect(runtimeAfter.contains("  enable: true"))
+        #expect(!runtimeAfter.contains("  enable: false"))
+
+        // 2. Reloaded managed-apps with stale ruleCount < expected must fail validation
+        await mock.setProviders([
+            "managed-apps-block": ClashRuleProvider(name: "managed-apps-block", behavior: "classical", ruleCount: 0),
+            "managed-apps": ClashRuleProvider(name: "managed-apps", behavior: "classical", ruleCount: 1)
+        ])
+        let staleResult = try await patcher.applyAndReload(
+            ruleSets: sets,
+            wgOutboundName: "US-WG",
+            allowLAN: false,
+            currentTUNEnabled: nil,
+            client: mock
+        )
+        #expect(staleResult.ruleValidation.isValid == false)
+        #expect(staleResult.ruleValidation.issues.contains { $0.contains("managed-apps") && $0.contains("1") })
+
+        // 3. Reloaded managed-apps-block with insufficient ruleCount when blocking must fail validation
+        let blockedSets = RuleGenerator.generate(apps: [chrome], masterEnabled: true, blockAllManaged: true)
+        #expect(blockedSets.blockRules.count >= 2)
+        await mock.setProviders([
+            "managed-apps-block": ClashRuleProvider(name: "managed-apps-block", behavior: "classical", ruleCount: 0),
+            "managed-apps": ClashRuleProvider(name: "managed-apps", behavior: "classical", ruleCount: blockedSets.managedRules.count)
+        ])
+        let staleBlockResult = try await patcher.applyAndReload(
+            ruleSets: blockedSets,
+            wgOutboundName: "US-WG",
+            allowLAN: false,
+            currentTUNEnabled: nil,
+            client: mock
+        )
+        #expect(staleBlockResult.ruleValidation.isValid == false)
+        #expect(staleBlockResult.ruleValidation.issues.contains { $0.contains("managed-apps-block") })
+
+        // 4. Verge 2.5.10 Service Mode helper bundle path is whitelisted in GuardianRouteTable
+        #expect(GuardianRouteTable.allowedClashPathPrefixes.contains(
+            "/Library/PrivilegedHelperTools/io.github.clash-verge-rev.clash-verge-rev.service.bundle"
+        ))
     }
 }

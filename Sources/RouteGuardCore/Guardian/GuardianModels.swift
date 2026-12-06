@@ -286,6 +286,7 @@ public enum GuardianRouteTable {
         "/Applications/Clash Verge.app",
         "/Applications/Clash Verge Rev.app",
         "/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev",
-        "/Library/PrivilegedHelperTools/clash-verge-service"
+        "/Library/PrivilegedHelperTools/clash-verge-service",
+        "/Library/PrivilegedHelperTools/io.github.clash-verge-rev.clash-verge-rev.service.bundle"
     ]
 }

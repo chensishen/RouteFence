@@ -641,13 +641,13 @@ struct WatchdogLineHealthTests {
 
         let t0 = Date(timeIntervalSince1970: 9000)
 
-        // 1. Both FlClash & Verge running + FlClash unreachable -> MUST NOT fire because configured FlClash core is still running!
-        await mockClient.setConfigError(ClashAPIError.networkError("connection refused"))
+        // 1. Both FlClash & Verge running + FlClash active (reachable & TUN ON) -> MUST NOT fire because configured FlClash core is active!
         _ = await watchdog.pollOnce(now: t0)
         _ = await watchdog.pollOnce(now: t0.addingTimeInterval(0.5))
         #expect(await recorder.detectedClientSwitches.isEmpty)
 
-        // 2. FlClash quits, only verge-mihomo remains -> fires .vergeController immediately (even within 2s process scan interval!)
+        // 2. FlClash quits & becomes unreachable, only verge-mihomo remains -> fires .vergeController immediately (even within 2s process scan interval!)
+        await mockClient.setConfigError(ClashAPIError.networkError("connection refused"))
         psBox.set("""
           202 /Applications/Clash Verge.app/Contents/MacOS/verge-mihomo -u /var/run/clash-verge-service/users/501/verge-mihomo.sock
         """)
@@ -670,6 +670,143 @@ struct WatchdogLineHealthTests {
         """)
         _ = await watchdog.pollOnce(now: t0.addingTimeInterval(4.6))
         #expect(await recorder.detectedClientSwitches == [.vergeController, .vergeController, .flClashController])
+    }
+
+    @Test("W8A: Background client with tun.enable=false + foreign utun is NOT VPN active, emits tunOff, and switches dual-client to active peer")
+    func tunConfigDisabledWithForeignUtunIsOfflineAndTriggersDualClientSwitch() async {
+        let flClashProc = CoreProcessInfo(
+            pid: 101,
+            command: "/Applications/FlClash.app/Contents/MacOS/FlClashCore -f /tmp/config.yaml",
+            clientKind: .flClash
+        )
+        let vergeProc = CoreProcessInfo(
+            pid: 202,
+            command: "/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo -u /var/run/verge.sock",
+            clientKind: .clashVerge
+        )
+
+        // Pure helper: currentClientInactive == true allows switch even when both processes are running
+        #expect(
+            WatchdogService.detectActiveClientSwitch(
+                currentMode: .flClashController,
+                coreProcesses: [flClashProc, vergeProc],
+                currentClientInactive: true
+            ) == .vergeController
+        )
+        #expect(
+            WatchdogService.detectActiveClientSwitch(
+                currentMode: .vergeController,
+                coreProcesses: [flClashProc, vergeProc],
+                currentClientInactive: true
+            ) == .flClashController
+        )
+        #expect(
+            WatchdogService.detectActiveClientSwitch(
+                currentMode: .flClashController,
+                coreProcesses: [flClashProc],
+                currentClientInactive: true
+            ) == nil
+        )
+
+        // End-to-end: FlClash stays open with tun.enable=false while Clash Verge owns active utun5
+        let mockClient = MockWatchdogClashClient()
+        await mockClient.setConfig(ClashConfig(
+            mode: "rule",
+            ipv6: false,
+            findProcessMode: "always",
+            allowLan: false,
+            tun: ClashTUNConfig(enable: false, stack: "gvisor", autoRoute: true),
+            dns: ClashDNSConfig(enable: true, ipv6: false, respectRules: true)
+        ))
+        let recorder = EventRecorder()
+        var settings = makeSettings(outbound: "US-Oregon-WG")
+        settings.accessMode = .flClashController
+
+        let dualPS = """
+          101 /Applications/FlClash.app/Contents/MacOS/FlClashCore -f /Users/test/config.yaml
+          202 /Applications/Clash Verge.app/Contents/MacOS/verge-mihomo -u /var/run/clash-verge-service/users/501/verge-mihomo.sock
+        """
+        let watchdog = WatchdogService(
+            settings: settings,
+            clashClient: mockClient,
+            tunInspector: { [TUNInterfaceInspector.TUNInterfaceInfo(name: "utun5", addresses: ["198.18.0.1"])] },
+            coreMonitor: CoreProcessMonitor { _, _ in dualPS },
+            onAutoHealNeeded: { reasons in await recorder.recordAutoHeal(reasons) },
+            onAlert: { type, detail in await recorder.recordAlert(type, detail) },
+            onRunningClientSwitchDetected: { mode in await recorder.recordClientSwitch(mode) }
+        )
+
+        let health = await watchdog.pollOnce(now: Date(timeIntervalSince1970: 9100))
+        #expect(health.coreReachable == true)
+        #expect(health.tunConfigEnabled == false)
+        #expect(health.tunInterfaceActive == true)
+        #expect(health.isEffectiveTUNActive == false)
+        #expect(health.isVPNActive == false)
+        #expect(health.isFullyProtected == false)
+
+        let live = await watchdog.liveVPNStatus()
+        #expect(live.isVPNActive == false)
+        #expect(live.isFullyHealthy == false)
+
+        let alerts = await recorder.alerts
+        #expect(alerts.contains { $0.0 == .tunOff && $0.1.contains("tun.enable=false") })
+        #expect(await recorder.autoHealEvents.isEmpty)
+        #expect(await recorder.detectedClientSwitches == [.vergeController])
+    }
+
+    @Test("W8A: updateExpectedRuleCounts detects stale managed-apps ruleCount and triggers auto-heal")
+    func expectedRuleCountDetectsStaleProviderAndTriggersAutoHeal() async {
+        let mockClient = MockWatchdogClashClient()
+        await mockClient.setProviders([
+            "managed-apps-block": ClashRuleProvider(name: "managed-apps-block", behavior: "classical", ruleCount: 0),
+            "managed-apps": ClashRuleProvider(name: "managed-apps", behavior: "classical", ruleCount: 1)
+        ])
+
+        let recorder = EventRecorder()
+        let watchdog = WatchdogService(
+            settings: makeSettings(outbound: "US-Oregon-WG"),
+            clashClient: mockClient,
+            tunInspector: { [TUNInterfaceInspector.TUNInterfaceInfo(name: "utun5", addresses: ["198.18.0.1"])] },
+            coreMonitor: CoreProcessMonitor { _, _ in "" },
+            autoHealCooldownSeconds: 15.0,
+            onAutoHealNeeded: { reasons in await recorder.recordAutoHeal(reasons) }
+        )
+
+        await watchdog.updateExpectedRuleCounts(managed: 10, block: 0)
+
+        let t0 = Date(timeIntervalSince1970: 9200)
+        let staleHealth = await watchdog.pollOnce(now: t0)
+        #expect(staleHealth.isVPNActive == true)
+        #expect(staleHealth.rulesValid == false)
+        #expect(staleHealth.ruleValidationIssues.contains { $0.contains("managed-apps") && $0.contains("1") && $0.contains("10") })
+        #expect(await recorder.autoHealEvents.count == 1)
+
+        // Providers with nil ruleCount remain compatible (no false failure)
+        await mockClient.setProviders([
+            "managed-apps-block": ClashRuleProvider(name: "managed-apps-block", behavior: "classical", ruleCount: nil),
+            "managed-apps": ClashRuleProvider(name: "managed-apps", behavior: "classical", ruleCount: nil)
+        ])
+        let nilCountHealth = await watchdog.pollOnce(now: t0.addingTimeInterval(1.0))
+        #expect(nilCountHealth.rulesValid == true)
+
+        // Full ruleCount recovers rulesValid
+        await mockClient.setProviders([
+            "managed-apps-block": ClashRuleProvider(name: "managed-apps-block", behavior: "classical", ruleCount: 0),
+            "managed-apps": ClashRuleProvider(name: "managed-apps", behavior: "classical", ruleCount: 10)
+        ])
+        let recoveredHealth = await watchdog.pollOnce(now: t0.addingTimeInterval(2.0))
+        #expect(recoveredHealth.rulesValid == true)
+        #expect(recoveredHealth.isFullyProtected == true)
+
+        // When blockAllManaged is enabled, insufficient managed-apps-block ruleCount is also caught
+        var blockedSettings = makeSettings(outbound: "US-Oregon-WG")
+        blockedSettings.blockAllManaged = true
+        await watchdog.updateSettings(blockedSettings)
+        await watchdog.updateExpectedRuleCounts(managed: 10, block: 4)
+        let staleBlockHealth = await watchdog.pollOnce(now: t0.addingTimeInterval(20.0))
+        #expect(staleBlockHealth.rulesValid == false)
+        #expect(staleBlockHealth.ruleValidationIssues.contains { $0.contains("managed-apps-block") && $0.contains("4") })
+        #expect(await recorder.autoHealEvents.count == 2)
     }
 
     @Test("W6C: updateClient resets lastProxies so switching client immediately emits fresh proxy snapshot")

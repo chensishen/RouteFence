@@ -79,11 +79,15 @@ public enum ProtectionEvaluator {
             )
         }
 
-        // 2. VPN 离线判定：内核连续失联 或 真实内核 TUN 网卡未激活（R6：准确区分「VPN 已关」与「VPN 已开 · 规则未生效」）
-        if !effectiveCoreReachable || !health.tunInterfaceActive {
+        // 2. VPN 离线判定：内核连续失联 或 真实内核 TUN 网卡未激活 或 当前客户端已关闭 TUN（R6：准确区分「VPN 已关」与「VPN 已开 · 规则未生效」）
+        let currentClientTUNDisabled = health.coreReachable && !health.tunConfigEnabled
+        if !effectiveCoreReachable || !health.tunInterfaceActive || currentClientTUNDisabled {
             var reasons: [String] = []
             if !effectiveCoreReachable {
                 reasons.append("Clash 内核失联（连续 \(consecutiveCoreFailures) 次探测失败）")
+            }
+            if currentClientTUNDisabled {
+                reasons.append("当前 Clash 客户端已关闭 TUN 模式（tun.enable=false）")
             }
             if !health.tunInterfaceActive {
                 reasons.append("未检测到活跃的 VPN TUN 网卡")

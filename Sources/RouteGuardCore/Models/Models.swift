@@ -540,12 +540,16 @@ public struct HealthStatus: Equatable, Sendable {
         mode.lowercased() == "rule"
     }
 
+    public var isEffectiveTUNActive: Bool {
+        tunInterfaceActive && (!coreReachable || tunConfigEnabled)
+    }
+
     public var isVPNActive: Bool {
-        coreReachable && tunInterfaceActive
+        coreReachable && tunConfigEnabled && tunInterfaceActive
     }
 
     public var isFullyProtected: Bool {
-        coreReachable && tunInterfaceActive && isRuleMode && rulesValid && outboundSafety.isValid
+        coreReachable && tunConfigEnabled && tunInterfaceActive && isRuleMode && rulesValid && outboundSafety.isValid
     }
 }
 

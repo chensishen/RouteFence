@@ -44,11 +44,11 @@ public struct LiveVPNStatus: Equatable, Sendable {
     }
 
     public var isVPNActive: Bool {
-        coreReachable && tunInterfaceActive
+        coreReachable && tunConfigEnabled && tunInterfaceActive
     }
 
     public var isFullyHealthy: Bool {
-        coreReachable && tunInterfaceActive && isRuleMode && rulesValid && outboundSafety.isValid
+        coreReachable && tunConfigEnabled && tunInterfaceActive && isRuleMode && rulesValid && outboundSafety.isValid
     }
 }
 
@@ -110,6 +110,8 @@ public actor WatchdogService {
     private var lastDNSFallbackReadAt: Date?
     private var cachedDNSFallback: ClashDNSConfig?
     private var consecutiveProxiesFetchFailures: Int = 0
+    private var expectedManagedRuleCount: Int = 0
+    private var expectedBlockRuleCount: Int = 0
     private var lastExternalCoreProcesses: [CoreProcessInfo] = []
     private var lastTUNInterfaces: [TUNInterfaceInspector.TUNInterfaceInfo] = []
 
@@ -212,6 +214,11 @@ public actor WatchdogService {
         self.consecutiveProxiesFetchFailures = 0
     }
 
+    public func updateExpectedRuleCounts(managed: Int, block: Int) {
+        expectedManagedRuleCount = max(0, managed)
+        expectedBlockRuleCount = max(0, block)
+    }
+
     public func setHandlers(
         onHealthUpdated: HealthUpdateHandler? = nil,
         onBlockStateChanged: BlockStateChangeHandler? = nil,
@@ -228,12 +235,14 @@ public actor WatchdogService {
         if let onRunningClientSwitchDetected { self.onRunningClientSwitchDetected = onRunningClientSwitchDetected }
     }
 
-    /// 检测用户是否已关闭当前选定客户端并启动了另一个受支持的 Clash 客户端（FlClash ↔ Clash Verge Rev）
-    /// - 仅在 `currentMode` 为 `.flClashController` 或 `.vergeController`、当前客户端无运行内核、
-    ///   且有且仅有另一个受支持客户端正在运行时才建议切换（双开时保留用户意图，绝不误切）
+    /// 检测用户是否已切换至另一个受支持的 Clash 客户端（FlClash ↔ Clash Verge Rev）
+    /// - 仅在 `currentMode` 为 `.flClashController` 或 `.vergeController` 且有且仅有另一个受支持客户端正在运行时才建议切换
+    /// - 默认（`currentClientInactive == false`）时若当前客户端内核仍在运行则保留用户意图返回 `nil`
+    /// - 当 `currentClientInactive == true`（当前客户端 TUN 关闭或控制口不可达）时，即使旧客户端仍在后台存活也切换到唯一的另一运行客户端
     public static func detectActiveClientSwitch(
         currentMode: AccessMode,
-        coreProcesses: [CoreProcessInfo]
+        coreProcesses: [CoreProcessInfo],
+        currentClientInactive: Bool = false
     ) -> AccessMode? {
         guard currentMode == .flClashController || currentMode == .vergeController else {
             return nil
@@ -251,7 +260,7 @@ public actor WatchdogService {
             }
         }
 
-        guard !runningModes.contains(currentMode) else {
+        if !currentClientInactive && runningModes.contains(currentMode) {
             return nil
         }
 
@@ -411,13 +420,32 @@ public actor WatchdogService {
 
         do {
             let providersResp = try await client.getRuleProviders()
-            if providersResp.providers[settings.blockRuleProviderName] == nil {
+            let blockProvider = providersResp.providers[settings.blockRuleProviderName]
+            if blockProvider == nil {
                 rulesValid = false
                 ruleIssues.append("缺少阻断规则集 provider：\(settings.blockRuleProviderName)")
             }
-            if providersResp.providers[settings.ruleProviderName] == nil {
+            let managedProvider = providersResp.providers[settings.ruleProviderName]
+            if managedProvider == nil {
                 rulesValid = false
                 ruleIssues.append("缺少围栏规则集 provider：\(settings.ruleProviderName)")
+            }
+            if settings.masterEnabled {
+                if expectedManagedRuleCount > 0,
+                   let managedProvider,
+                   let actualCount = managedProvider.ruleCount,
+                   actualCount < expectedManagedRuleCount {
+                    rulesValid = false
+                    ruleIssues.append("围栏规则集 \(settings.ruleProviderName) 规则数不足（当前 \(actualCount)，预期至少 \(expectedManagedRuleCount)）")
+                }
+                if (settings.blockAllManaged || lineDownBlocked),
+                   expectedBlockRuleCount > 0,
+                   let blockProvider,
+                   let actualBlockCount = blockProvider.ruleCount,
+                   actualBlockCount < expectedBlockRuleCount {
+                    rulesValid = false
+                    ruleIssues.append("阻断规则集 \(settings.blockRuleProviderName) 规则数不足（当前 \(actualBlockCount)，预期至少 \(expectedBlockRuleCount)）")
+                }
             }
         } catch {
             rulesValid = false
@@ -505,9 +533,10 @@ public actor WatchdogService {
         await emitTransitionAlerts(for: newHealth, inReloadSuppression: inReloadSuppression)
 
         // 9. 自愈触发：VPN 已开但规则未生效或非 Rule 模式（限频防抖）
+        let effectiveTUNActive = tunActive && tunConfigEnabled
         if settings.masterEnabled
             && newHealth.coreReachable
-            && newHealth.tunInterfaceActive
+            && effectiveTUNActive
             && (!newHealth.rulesValid || !newHealth.isRuleMode)
             && !inReloadSuppression {
             let canTriggerHeal = lastAutoHealAt == nil
@@ -587,9 +616,13 @@ public actor WatchdogService {
 
     private func notifyRunningClientSwitchIfNeeded(now: Date) async {
         guard let onRunningClientSwitchDetected else { return }
+        let currentClientInactive = effectiveArmed
+            ? (!health.coreReachable || !health.tunConfigEnabled)
+            : !health.tunInterfaceActive
         guard let detectedMode = Self.detectActiveClientSwitch(
             currentMode: settings.accessMode,
-            coreProcesses: lastExternalCoreProcesses
+            coreProcesses: lastExternalCoreProcesses,
+            currentClientInactive: currentClientInactive
         ) else {
             return
         }
@@ -688,13 +721,17 @@ public actor WatchdogService {
     }
 
     private func emitTransitionAlerts(for status: HealthStatus, inReloadSuppression: Bool) async {
-        if !status.tunInterfaceActive {
-            await emitAlertOnce(.tunOff, detail: "未检测到活跃的 VPN TUN 网卡（tun.enable=\(status.tunConfigEnabled)）")
+        let effectiveTUNActive = status.tunInterfaceActive && status.tunConfigEnabled
+        if !effectiveTUNActive {
+            let detail = !status.tunConfigEnabled
+                ? "当前 Clash 客户端未开启 TUN 模式（tun.enable=false）"
+                : "未检测到活跃的 VPN TUN 网卡（tun.enable=true）"
+            await emitAlertOnce(.tunOff, detail: detail)
         } else {
             activeAlertFlags.remove(.tunOff)
         }
 
-        if status.tunInterfaceActive && (!status.rulesValid || !status.isRuleMode) {
+        if effectiveTUNActive && (!status.rulesValid || !status.isRuleMode) {
             if !inReloadSuppression {
                 let detail = status.ruleValidationIssues.isEmpty
                     ? "Clash 当前模式为 \(status.mode)"

@@ -353,4 +353,52 @@ struct ProtectionEvaluatorTests {
         #expect(ProtectionEvaluator.appBadge(for: disabledApp, protectionState: .normal, settings: settings).rawValue == "已移出围栏")
         #expect(ProtectionEvaluator.appBadge(for: enabledApp, protectionState: .normal, settings: settings, hasAppAnomaly: true).rawValue == "线路异常")
     }
+
+    @Test("W8A: Current client with tun.enable=false evaluates as VPN offline (purple/red, NEVER green) even when another client's utun exists")
+    func currentClientTunDisabledWithForeignUtunIsOfflineNeverGreen() {
+        let settings = makeSettings()
+        let app = ManagedApp(name: "Chrome", bundleID: "com.google.Chrome", bundlePath: "/Applications/Google Chrome.app")
+        let foreignUtunHealth = makeHealthyStatus(
+            coreReachable: true,
+            tunConfigEnabled: false,
+            tunInterfaceActive: true,
+            mode: "rule",
+            rulesValid: true,
+            outboundSafety: .validProxyLeaf
+        )
+
+        #expect(foreignUtunHealth.isEffectiveTUNActive == false)
+        #expect(foreignUtunHealth.isVPNActive == false)
+        #expect(foreignUtunHealth.isFullyProtected == false)
+
+        // Guardian actively blocking -> purple (VPN offline), never green
+        let withGuardian = ProtectionEvaluator.evaluate(
+            settings: settings,
+            health: foreignUtunHealth,
+            guardianStatus: makeBlockingGuardian()
+        )
+        if case .vpnOfflineGuardianBlocking(let summary) = withGuardian.state {
+            #expect(summary.contains("tun.enable=false"))
+        } else {
+            Issue.record("Expected .vpnOfflineGuardianBlocking when tunConfigEnabled=false, got \(withGuardian.state)")
+        }
+        #expect(withGuardian.statusLight == .purple)
+        #expect(withGuardian.statusLight != .green)
+        #expect(ProtectionEvaluator.appBadge(for: app, protectionState: withGuardian.state, settings: settings) == .fencedBlocked)
+
+        // Guardian inactive -> red (protectionFailed), never green
+        let withoutGuardian = ProtectionEvaluator.evaluate(
+            settings: settings,
+            health: foreignUtunHealth,
+            guardianStatus: nil
+        )
+        if case .protectionFailed(let reasons) = withoutGuardian.state {
+            #expect(reasons.contains { $0.contains("tun.enable=false") })
+        } else {
+            Issue.record("Expected .protectionFailed when tunConfigEnabled=false and guardian is inactive, got \(withoutGuardian.state)")
+        }
+        #expect(withoutGuardian.statusLight == .red)
+        #expect(withoutGuardian.statusLight != .green)
+        #expect(ProtectionEvaluator.appBadge(for: app, protectionState: withoutGuardian.state, settings: settings) == .lineAnomaly)
+    }
 }

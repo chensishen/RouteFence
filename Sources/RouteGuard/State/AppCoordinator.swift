@@ -286,19 +286,36 @@ public final class AppCoordinator: ObservableObject {
 
     // MARK: - Discovery & Clash Client
 
+    private func runningClientModes() -> Set<AccessMode> {
+        let cores = CoreProcessMonitor().detectCoreProcesses(includeEmbedded: false)
+        var modes: Set<AccessMode> = []
+        for core in cores {
+            switch core.clientKind {
+            case .flClash:
+                modes.insert(.flClashController)
+            case .clashVerge:
+                modes.insert(.vergeController)
+            case .mihomo, .routeGuardEmbedded:
+                break
+            }
+        }
+        return modes
+    }
+
     private func performAutoDiscoveryOnStartup() {
         let all = discovery.discoverAll()
         discoveryResults = all
+        let running = runningClientModes()
 
         if !settings.onboardingCompleted && !settings.hasConfiguredOutbound {
-            if let preferred = discovery.discover(preferredMode: nil) {
+            if let preferred = discovery.discover(preferredMode: nil, runningClients: running) {
                 lastDiscovery = preferred
                 settings.accessMode = preferred.accessMode
                 settings.clashAPIURL = preferred.apiURL
                 discoveredSecret = preferred.secret
                 Task { await persistSettingsSilently() }
             }
-        } else if let matched = discovery.discover(preferredMode: settings.accessMode) {
+        } else if let matched = discovery.discover(preferredMode: settings.accessMode, runningClients: running) {
             lastDiscovery = matched
             discoveredSecret = matched.secret
             if settings.clashAPIURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -314,9 +331,11 @@ public final class AppCoordinator: ObservableObject {
     public func runAutoDiscovery(preferredMode: AccessMode? = nil) async {
         let all = discovery.discoverAll()
         discoveryResults = all
+        let running = runningClientModes()
 
-        let targetMode = preferredMode ?? (settings.accessMode.isImplemented ? settings.accessMode : nil)
-        guard let result = discovery.discover(preferredMode: targetMode) ?? discovery.discover(preferredMode: nil) else {
+        let targetMode = preferredMode
+        guard let result = discovery.discover(preferredMode: targetMode, runningClients: running)
+            ?? discovery.discover(preferredMode: nil, runningClients: running) else {
             lastErrorMessage = "未在本机检测到 FlClash 或 Clash Verge Rev 配置文件，请确认客户端已安装并至少运行过一次。"
             return
         }
@@ -341,7 +360,7 @@ public final class AppCoordinator: ObservableObject {
         await watchdog.updateClient(clashClient)
         await restartTrafficCollector()
         _ = await watchdog.pollOnce(forceDelayProbe: false)
-        await refreshProxies(silent: true)
+        await refreshProxies(silent: false)
         await syncGuardianNow(forceFlushDNS: false)
 
         let modeDesc = result.isServiceMode ? "\(result.accessMode.displayName)（Service Socket）" : result.accessMode.displayName
@@ -406,24 +425,124 @@ public final class AppCoordinator: ObservableObject {
     }
 
     public func refreshProxies(silent: Bool = false) async {
-        guard let client = clashClient else {
-            if !silent {
-                lastErrorMessage = "Clash 控制接口地址无效，请先检查连接配置。"
+        // 每次刷新前实时重读当前客户端配置中的最新密钥，避免 Clash 重启后使用旧随机 secret 触发 401（K6）
+        if !hasManualSecretStored {
+            let freshSecret = discovery.readSecret(for: settings.accessMode)
+            if !freshSecret.isEmpty {
+                discoveredSecret = freshSecret
             }
-            return
+            rebuildClashClient()
         }
+
         isRefreshingProxies = true
         defer { isRefreshingProxies = false }
 
-        do {
-            let response = try await client.getProxies()
-            proxiesMap = response.proxies
-            availableProxies = Self.sortProxies(Array(response.proxies.values))
-        } catch {
-            if !silent && !Self.isOfflineClashError(error) {
-                lastErrorMessage = "读取出站列表失败：\(error.localizedDescription)"
+        if let client = clashClient {
+            do {
+                let merged = try await fetchMergedProxies(using: client)
+                proxiesMap = merged
+                availableProxies = Self.sortProxies(Array(merged.values))
+                if !silent {
+                    lastErrorMessage = nil
+                }
+                return
+            } catch {
+                // K6: 遇到 401 或连接失败时，自动探测当前运行中的客户端并重试一次
+                if let recovered = await attemptAutoRecoverProxyClient() {
+                    do {
+                        let merged = try await fetchMergedProxies(using: recovered)
+                        proxiesMap = merged
+                        availableProxies = Self.sortProxies(Array(merged.values))
+                        if !silent {
+                            lastErrorMessage = nil
+                        }
+                        return
+                    } catch {
+                        if !silent {
+                            lastErrorMessage = "读取 Clash 代理列表失败（\(settings.clashAPIURL)）：\(error.localizedDescription)"
+                        }
+                        return
+                    }
+                }
+                if !silent {
+                    lastErrorMessage = "读取 Clash 代理列表失败（\(settings.clashAPIURL)）：\(error.localizedDescription)"
+                }
+                return
             }
         }
+
+        // clashClient 为空时尝试自动探测存活客户端
+        if let recovered = await attemptAutoRecoverProxyClient() {
+            do {
+                let merged = try await fetchMergedProxies(using: recovered)
+                proxiesMap = merged
+                availableProxies = Self.sortProxies(Array(merged.values))
+                if !silent {
+                    lastErrorMessage = nil
+                }
+                return
+            } catch {
+                if !silent {
+                    lastErrorMessage = "读取 Clash 代理列表失败（\(settings.clashAPIURL)）：\(error.localizedDescription)"
+                }
+                return
+            }
+        }
+
+        if !silent {
+            lastErrorMessage = "Clash 控制接口地址无效或客户端未运行，请先启动 FlClash / Clash Verge Rev 后点击「自动读取客户端配置」。"
+        }
+    }
+
+    private func fetchMergedProxies(using client: ClashAPIClient) async throws -> [String: ClashProxyInfo] {
+        let response = try await client.getProxies()
+        var merged = response.proxies
+        // 兼容合并 /providers/proxies 中可能存在的独立代理节点
+        if let providersResp = try? await client.getProxyProviders() {
+            for provider in providersResp.providers.values {
+                for proxy in provider.proxies ?? [] {
+                    let key = proxy.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !key.isEmpty, merged[key] == nil else { continue }
+                    merged[key] = proxy
+                }
+            }
+        }
+        return merged
+    }
+
+    private func attemptAutoRecoverProxyClient() async -> ClashAPIClient? {
+        let all = discovery.discoverAll()
+        discoveryResults = all
+        guard !all.isEmpty else { return nil }
+
+        let running = runningClientModes()
+        let ordered = all.sorted { lhs, rhs in
+            let lRun = running.contains(lhs.accessMode) ? 0 : 1
+            let rRun = running.contains(rhs.accessMode) ? 0 : 1
+            if lRun != rRun { return lRun < rRun }
+            if lhs.accessMode == settings.accessMode && rhs.accessMode != settings.accessMode { return true }
+            if rhs.accessMode == settings.accessMode && lhs.accessMode != settings.accessMode { return false }
+            return lhs.isServiceMode && !rhs.isServiceMode
+        }
+
+        for candidate in ordered {
+            guard let candidateClient = try? ClashAPIClient(urlString: candidate.apiURL, secret: candidate.secret) else {
+                continue
+            }
+            if (try? await candidateClient.getProxies()) != nil {
+                lastDiscovery = candidate
+                settings.accessMode = candidate.accessMode
+                settings.clashAPIURL = candidate.apiURL
+                discoveredSecret = candidate.secret
+                clashClient = candidateClient
+                await persistSettingsSilently()
+                await watchdog.updateSettings(settings)
+                await watchdog.updateClient(candidateClient)
+                await restartTrafficCollector()
+                return candidateClient
+            }
+        }
+        return nil
     }
 
     private static func sortProxies(_ list: [ClashProxyInfo]) -> [ClashProxyInfo] {
@@ -436,8 +555,8 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private static func proxySortRank(_ proxy: ClashProxyInfo) -> Int {
-        if proxy.isWireGuardLeaf { return 0 }
-        if !proxy.isStrategyGroup { return 1 }
+        if proxy.isSelectableProxyLeaf { return 0 }
+        if proxy.isBuiltInNonProxy { return 1 }
         return 2
     }
 
@@ -621,12 +740,22 @@ public final class AppCoordinator: ObservableObject {
 
         if previousURL != settings.clashAPIURL || previousMode != settings.accessMode {
             if previousMode != settings.accessMode {
-                discoveredSecret = discovery.readSecret(for: settings.accessMode)
+                if let discovered = discovery.discover(preferredMode: settings.accessMode) {
+                    lastDiscovery = discovered
+                    discoveredSecret = discovered.secret
+                    if previousURL == settings.clashAPIURL {
+                        settings.clashAPIURL = discovered.apiURL
+                        await persistSettings()
+                        await watchdog.updateSettings(settings)
+                    }
+                } else {
+                    discoveredSecret = discovery.readSecret(for: settings.accessMode)
+                }
             }
             rebuildClashClient()
             await watchdog.updateClient(clashClient)
             await restartTrafficCollector()
-            await refreshProxies(silent: true)
+            await refreshProxies(silent: false)
         }
 
         if resyncClash {
@@ -673,14 +802,14 @@ public final class AppCoordinator: ObservableObject {
     public func applyOneClickRepair() async -> Bool {
         let outbound = settings.wgOutboundName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !outbound.isEmpty else {
-            lastErrorMessage = "请先在设置或向导中指定专属 WireGuard 叶子出站，再执行一键修复。"
+            lastErrorMessage = "请先在设置或向导中指定专属代理叶子出站，再执行一键修复。"
             return false
         }
 
         if !proxiesMap.isEmpty {
             let safety = ClashRuleValidator.validateOutboundSafety(outboundName: outbound, proxies: proxiesMap)
             guard safety.isValid else {
-                lastErrorMessage = "拒绝修补：\(safety.summary)。请先切换为 WireGuard 叶子节点。"
+                lastErrorMessage = "拒绝修补：\(safety.summary)。请先切换为非策略组的独立代理叶子节点。"
                 return false
             }
         }

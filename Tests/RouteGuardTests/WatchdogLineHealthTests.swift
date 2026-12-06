@@ -31,7 +31,9 @@ private actor MockWatchdogClashClient: ClashAPIControlling {
         "SelectorGroup": ClashProxyInfo(name: "SelectorGroup", type: "Selector", all: ["US-Oregon-WG", "DIRECT"]),
         "FallbackGroup": ClashProxyInfo(name: "FallbackGroup", type: "Fallback", all: ["US-Oregon-WG", "DIRECT"]),
         "SS-Node": ClashProxyInfo(name: "SS-Node", type: "Shadowsocks"),
-        "DIRECT": ClashProxyInfo(name: "DIRECT", type: "Direct")
+        "US-Reality": ClashProxyInfo(name: "US-Reality", type: "Vless"),
+        "DIRECT": ClashProxyInfo(name: "DIRECT", type: "Direct"),
+        "REJECT": ClashProxyInfo(name: "REJECT", type: "Reject")
     ]
 
     var delayResultsByURL: [String: Result<Int, Error>] = [
@@ -271,7 +273,7 @@ struct WatchdogLineHealthTests {
             "http://cp.cloudflare.com/generate_204": .failure(ClashAPIError.timeout)
         ])
         let timeoutHealth = await watchdog.pollOnce(now: Date(timeIntervalSince1970: 3020), forceDelayProbe: true)
-        #expect(timeoutHealth.outboundSafety == .validWireGuardLeaf)
+        #expect(timeoutHealth.outboundSafety == .validProxyLeaf)
         #expect(timeoutHealth.outboundDelayMs == nil)
         #expect(timeoutHealth.outboundDelayError != nil)
         #expect(await watchdog.lineDownBlocked == false)
@@ -295,14 +297,14 @@ struct WatchdogLineHealthTests {
 
         // Start healthy
         let initial = await watchdog.pollOnce(now: Date(timeIntervalSince1970: 4000))
-        #expect(initial.outboundSafety == .validWireGuardLeaf)
+        #expect(initial.outboundSafety == .validProxyLeaf)
         #expect(await watchdog.lineDownBlocked == false)
 
         let unsafeOutbounds: [(String, ClashProxyInfo)] = [
             ("SelectorGroup", ClashProxyInfo(name: "SelectorGroup", type: "Selector", all: ["US-Oregon-WG", "DIRECT"])),
             ("FallbackGroup", ClashProxyInfo(name: "FallbackGroup", type: "Fallback", all: ["US-Oregon-WG", "DIRECT"])),
             ("DIRECT", ClashProxyInfo(name: "DIRECT", type: "Direct")),
-            ("SS-Node", ClashProxyInfo(name: "SS-Node", type: "Shadowsocks"))
+            ("REJECT", ClashProxyInfo(name: "REJECT", type: "Reject"))
         ]
 
         var timestamp: TimeInterval = 4010
@@ -330,7 +332,7 @@ struct WatchdogLineHealthTests {
 
             let recoveredHealth = await watchdog.pollOnce(now: Date(timeIntervalSince1970: timestamp))
             timestamp += 5
-            #expect(recoveredHealth.outboundSafety == .validWireGuardLeaf)
+            #expect(recoveredHealth.outboundSafety == .validProxyLeaf)
             #expect(await watchdog.lineDownBlocked == false)
         }
 

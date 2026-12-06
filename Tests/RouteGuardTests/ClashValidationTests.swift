@@ -286,22 +286,29 @@ struct ClashValidationTests {
         #expect(!ClashRuleValidator.validateRuleOrder(rules: hijacked, wgOutboundName: "US-Oregon-WG", allowLAN: true).isValid)
     }
 
-    @Test("K5 Outbound safety allows only WireGuard leaf nodes and rejects groups or other protocols")
+    @Test("K5 v1.4 Outbound safety allows any concrete proxy leaf node and rejects strategy groups or built-in non-proxy outbounds")
     func k5OutboundSafetyValidation() {
         let proxies: [String: ClashProxyInfo] = [
             "US-WG": ClashProxyInfo(name: "US-WG", type: "WireGuard"),
             "JP-WG-Lower": ClashProxyInfo(name: "JP-WG-Lower", type: "wireguard"),
+            "US-Reality": ClashProxyInfo(name: "US-Reality", type: "Vless"),
+            "SS-Leaf": ClashProxyInfo(name: "SS-Leaf", type: "Shadowsocks"),
+            "Trojan-HK": ClashProxyInfo(name: "Trojan-HK", type: "Trojan"),
+            "Hy2-SG": ClashProxyInfo(name: "Hy2-SG", type: "Hysteria2"),
             "SelectorGroup": ClashProxyInfo(name: "SelectorGroup", type: "Selector", now: "US-WG", all: ["US-WG", "DIRECT"]),
             "FallbackGroup": ClashProxyInfo(name: "FallbackGroup", type: "Fallback", now: "US-WG", all: ["US-WG", "DIRECT"]),
             "URLTestGroup": ClashProxyInfo(name: "URLTestGroup", type: "URLTest", now: "US-WG", all: ["US-WG"]),
             "LoadBalanceGroup": ClashProxyInfo(name: "LoadBalanceGroup", type: "LoadBalance", all: ["US-WG"]),
-            "SS-Leaf": ClashProxyInfo(name: "SS-Leaf", type: "Shadowsocks"),
             "DIRECT": ClashProxyInfo(name: "DIRECT", type: "Direct"),
-            "REJECT": ClashProxyInfo(name: "REJECT", type: "Reject")
+            "REJECT": ClashProxyInfo(name: "REJECT", type: "Reject"),
+            "REJECT-DROP": ClashProxyInfo(name: "REJECT-DROP", type: "RejectDrop"),
+            "PASS": ClashProxyInfo(name: "PASS", type: "Pass"),
+            "COMPATIBLE": ClashProxyInfo(name: "COMPATIBLE", type: "Compatible")
         ]
 
-        #expect(ClashConfigDiscovery.validateOutboundSafety(outboundName: "US-WG", proxies: proxies) == .validWireGuardLeaf)
-        #expect(ClashConfigDiscovery.validateOutboundSafety(outboundName: "JP-WG-Lower", proxies: proxies) == .validWireGuardLeaf)
+        for validLeaf in ["US-WG", "JP-WG-Lower", "US-Reality", "SS-Leaf", "Trojan-HK", "Hy2-SG"] {
+            #expect(ClashConfigDiscovery.validateOutboundSafety(outboundName: validLeaf, proxies: proxies) == .validProxyLeaf)
+        }
         #expect(ClashConfigDiscovery.validateOutboundSafety(outboundName: "", proxies: proxies) == .notConfigured)
         #expect(ClashConfigDiscovery.validateOutboundSafety(outboundName: "NonExistent", proxies: proxies) == .missing(name: "NonExistent"))
 
@@ -314,14 +321,58 @@ struct ClashValidationTests {
             }
         }
 
-        for nonWG in ["SS-Leaf", "DIRECT", "REJECT"] {
-            let status = ClashConfigDiscovery.validateOutboundSafety(outboundName: nonWG, proxies: proxies)
-            if case .nonWireGuard = status {
+        for builtIn in ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"] {
+            let status = ClashConfigDiscovery.validateOutboundSafety(outboundName: builtIn, proxies: proxies)
+            if case .builtInNonProxy = status {
                 #expect(!status.isValid)
             } else {
-                Issue.record("Expected nonWireGuard for \(nonWG), got \(status)")
+                Issue.record("Expected builtInNonProxy for \(builtIn), got \(status)")
             }
         }
+    }
+
+    @Test("K6 ClashConfigDiscovery reads Verge external-controller-unix and prioritizes running client")
+    func k6VergeSidecarUnixSocketAndRunningClientPriority() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("routeguard-k6-\(UUID().uuidString)", isDirectory: true)
+        let flDir = root.appendingPathComponent("flclash", isDirectory: true)
+        let vergeDir = root.appendingPathComponent("verge", isDirectory: true)
+        try FileManager.default.createDirectory(at: flDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vergeDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fakeUnixSock = root.appendingPathComponent("verge-mihomo.sock")
+        try "".write(to: fakeUnixSock, atomically: true, encoding: .utf8)
+
+        try """
+        external-controller: "127.0.0.1:9090"
+        secret: "flclash-secret-123"
+        """.write(to: flDir.appendingPathComponent("config.yaml"), atomically: true, encoding: .utf8)
+
+        try """
+        external-controller: ''
+        external-controller-unix: \(fakeUnixSock.path)
+        secret: "verge-secret-456"
+        """.write(to: vergeDir.appendingPathComponent("clash-verge.yaml"), atomically: true, encoding: .utf8)
+
+        let discovery = ClashConfigDiscovery(
+            flClashDir: flDir,
+            vergeDir: vergeDir,
+            serviceSocketPath: root.appendingPathComponent("nonexistent-service.sock").path
+        )
+
+        let verge = try #require(discovery.discoverClashVerge())
+        #expect(verge.apiURL == "unix://\(fakeUnixSock.path)")
+        #expect(verge.secret == "verge-secret-456")
+        #expect(!verge.isServiceMode)
+
+        let runningFl = try #require(discovery.discover(preferredMode: nil, runningClients: [.flClashController]))
+        #expect(runningFl.accessMode == .flClashController)
+        #expect(runningFl.apiURL == "http://127.0.0.1:9090")
+
+        let runningVerge = try #require(discovery.discover(preferredMode: nil, runningClients: [.vergeController]))
+        #expect(runningVerge.accessMode == .vergeController)
+        #expect(runningVerge.apiURL == "unix://\(fakeUnixSock.path)")
     }
 
     // MARK: - FlClash Patcher & Override Snippet

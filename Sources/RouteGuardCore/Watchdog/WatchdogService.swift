@@ -363,11 +363,11 @@ public actor WatchdogService {
             tunActive: tunActive
         )
 
-        // 6. 延迟探测（仅对合规 WireGuard 叶子出站，且在重载窗口及结束后 6s 内完全抑制）
+        // 6. 延迟探测（对任意合规的独立代理叶子出站，且在重载窗口及结束后 6s 内完全抑制）
         var outboundDelayMs = health.outboundDelayMs
         var outboundDelayError = health.outboundDelayError
 
-        if outboundSafety == .validWireGuardLeaf && settings.hasConfiguredOutbound {
+        if outboundSafety.isValid && settings.hasConfiguredOutbound {
             if !inReloadSuppression {
                 let shouldProbe = forceDelayProbe
                     || lastDelayProbeAt == nil
@@ -380,7 +380,7 @@ public actor WatchdogService {
                     )
                     outboundDelayMs = probeResult.delayMs
                     outboundDelayError = probeResult.error
-                    // 严格遵循 R6 / K5：纯 WireGuard 叶子节点测速超时仅记录告警，绝不设置 lineDownBlocked
+                    // 严格遵循 R6 / K5：独立代理叶子节点测速超时仅记录告警，绝不设置 lineDownBlocked
                 }
             }
         } else {

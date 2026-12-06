@@ -241,8 +241,21 @@ public struct ClashProxyInfo: Codable, Equatable, Sendable {
         "selector", "fallback", "urltest", "url-test", "loadbalance", "load-balance", "relay"
     ]
 
+    /// Clash / Mihomo 内建直连、放行或阻断伪出站类型（禁止作为专属代理线路）
+    public static let builtInNonProxyTypes: Set<String> = [
+        "direct", "reject", "rejectdrop", "reject-drop", "pass", "passrule", "pass-rule", "compatible"
+    ]
+
+    public static let builtInNonProxyNames: Set<String> = [
+        "DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE"
+    ]
+
     public static func isStrategyGroupType(_ type: String) -> Bool {
         strategyGroupTypes.contains(type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    public static func isBuiltInNonProxyType(_ type: String) -> Bool {
+        builtInNonProxyTypes.contains(type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
     public static func isWireGuardLeafType(_ type: String) -> Bool {
@@ -252,6 +265,18 @@ public struct ClashProxyInfo: Codable, Equatable, Sendable {
 
     public var isStrategyGroup: Bool {
         Self.isStrategyGroupType(type) || (all != nil && !(all?.isEmpty ?? true))
+    }
+
+    public var isBuiltInNonProxy: Bool {
+        Self.isBuiltInNonProxyType(type)
+            || Self.builtInNonProxyNames.contains(name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
+    }
+
+    /// 任意非策略组、非内建伪出站的真实独立代理叶子节点（支持 WireGuard / VLESS / VMess / SS / Trojan / Hysteria2 / TUIC / SOCKS5 等）
+    public var isSelectableProxyLeaf: Bool {
+        !isStrategyGroup
+            && !isBuiltInNonProxy
+            && !type.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     public var isWireGuardLeaf: Bool {
@@ -264,6 +289,28 @@ public struct ClashProxiesResponse: Codable, Equatable, Sendable {
 
     public init(proxies: [String: ClashProxyInfo] = [:]) {
         self.proxies = proxies
+    }
+}
+
+public struct ClashProxyProvider: Codable, Equatable, Sendable {
+    public var name: String?
+    public var type: String?
+    public var vehicleType: String?
+    public var proxies: [ClashProxyInfo]?
+
+    public init(name: String? = nil, type: String? = nil, vehicleType: String? = nil, proxies: [ClashProxyInfo]? = nil) {
+        self.name = name
+        self.type = type
+        self.vehicleType = vehicleType
+        self.proxies = proxies
+    }
+}
+
+public struct ClashProxyProvidersResponse: Codable, Equatable, Sendable {
+    public var providers: [String: ClashProxyProvider]
+
+    public init(providers: [String: ClashProxyProvider] = [:]) {
+        self.providers = providers
     }
 }
 
@@ -397,10 +444,17 @@ public protocol ClashAPIControlling: Sendable {
     func getRuleProviders() async throws -> ClashRuleProvidersResponse
     func updateRuleProvider(name: String) async throws
     func getProxies() async throws -> ClashProxiesResponse
+    func getProxyProviders() async throws -> ClashProxyProvidersResponse
     func measureProxyDelay(name: String, testURL: String, timeoutMs: Int) async throws -> Int
     func getConnections() async throws -> ClashConnectionsSnapshot
     func closeConnection(id: String) async throws
     func closeAllConnections() async throws
+}
+
+public extension ClashAPIControlling {
+    func getProxyProviders() async throws -> ClashProxyProvidersResponse {
+        ClashProxyProvidersResponse(providers: [:])
+    }
 }
 
 public enum AnyCodableValue: Codable, Equatable, Sendable {

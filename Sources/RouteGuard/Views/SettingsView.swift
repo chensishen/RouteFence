@@ -31,6 +31,9 @@ public struct SettingsView: View {
         }
         .onAppear {
             syncLocalFieldsFromCoordinator()
+            if coordinator.availableProxies.isEmpty {
+                Task { await coordinator.refreshProxies(silent: true) }
+            }
         }
         .onChange(of: coordinator.settings) { _, _ in
             syncLocalFieldsFromCoordinator()
@@ -62,7 +65,7 @@ public struct SettingsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("设置")
                     .font(.system(size: 16, weight: .bold))
-                Text("配置 Clash 客户端接入、专属 WireGuard 叶子线路、内置围栏守护与覆写片段")
+                Text("配置 Clash 客户端接入、专属代理叶子线路、内置围栏守护与覆写片段")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
             }
@@ -105,7 +108,7 @@ public struct SettingsView: View {
 
                 HStack(spacing: 8) {
                     Button {
-                        Task { await coordinator.runAutoDiscovery(preferredMode: coordinator.settings.accessMode) }
+                        Task { await coordinator.runAutoDiscovery(preferredMode: nil) }
                     } label: {
                         Label("自动读取客户端配置", systemImage: "sparkle.magnifyingglass")
                     }
@@ -208,7 +211,7 @@ public struct SettingsView: View {
     // MARK: - 2. WireGuard Outbound & Expected Egress IP (K5)
 
     private var wireGuardOutboundSection: some View {
-        settingsCard(title: "专属 WireGuard 线路与出口验证", subtitle: "仅允许非策略组的 WireGuard 叶子节点（K5）；策略组与非 WireGuard 出站一律标红禁用") {
+        settingsCard(title: "专属代理线路与出口验证", subtitle: "支持 WireGuard / VLESS / VMess / Shadowsocks / Trojan / Hysteria2 等任意独立代理叶子节点；策略组与 DIRECT / REJECT 等内建节点一律标红禁用") {
             VStack(alignment: .leading, spacing: 12) {
                 WireGuardOutboundPickerSection(
                     outboundName: $wgOutboundInput,
@@ -221,7 +224,7 @@ public struct SettingsView: View {
                     onSelectValid: { validName in
                         Task {
                             await coordinator.updateSettings({ $0.wgOutboundName = validName }, resyncClash: false)
-                            coordinator.showNotice("已选择 WireGuard 专属线路：\(validName)")
+                            coordinator.showNotice("已选择专属代理线路：\(validName)")
                         }
                     }
                 )

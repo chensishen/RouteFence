@@ -375,31 +375,31 @@ public enum AppProtectionBadge: String, Codable, Equatable, Sendable {
     case lineAnomaly = "线路异常"
 }
 
-/// 出站节点合规性校验（K5：仅允许非策略组的 WireGuard 叶子节点）
+/// 出站节点合规性校验（K5 / v1.4：允许任意非策略组、非内建伪出站的独立代理叶子节点）
 public enum OutboundSafetyStatus: Equatable, Sendable {
-    case validWireGuardLeaf
+    case validProxyLeaf
     case notConfigured
     case missing(name: String)
     case strategyGroup(name: String, type: String)
-    case nonWireGuard(name: String, type: String)
+    case builtInNonProxy(name: String, type: String)
 
     public var isValid: Bool {
-        if case .validWireGuardLeaf = self { return true }
+        if case .validProxyLeaf = self { return true }
         return false
     }
 
     public var summary: String {
         switch self {
-        case .validWireGuardLeaf:
-            return "WireGuard 叶子节点（合规）"
+        case .validProxyLeaf:
+            return "独立代理叶子节点（合规）"
         case .notConfigured:
-            return "尚未指定专属 WireGuard 出站"
+            return "尚未指定专属代理出站"
         case .missing(let name):
             return "找不到出站节点：\(name)"
         case .strategyGroup(let name, let type):
             return "出站 \(name) 为可回退策略组（\(type)），禁止使用"
-        case .nonWireGuard(let name, let type):
-            return "出站 \(name) 类型为 \(type)，非 WireGuard 叶子节点，禁止使用"
+        case .builtInNonProxy(let name, let type):
+            return "出站 \(name) 为内建直连/阻断节点（\(type)），禁止使用"
         }
     }
 }

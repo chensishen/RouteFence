@@ -1,8 +1,8 @@
 # RouteFence（线路围栏）开发文档
 
-文档版本：v1.3（围栏化改造） ｜ 日期：2026-12-06 ｜ 应用版本：v0.1.0（M3.5 已落地） ｜ 待实现：M3.6 / M3.7 / M3.8
+文档版本：v1.4（多协议叶子出站与 Clash 代理读取强化） ｜ 日期：2026-12-06 ｜ 应用版本：v0.2.0（M3.6 / M3.7 / M3.8 / M3.9 需求已纳入）
 
-> 阅读指引：需求编号 R1–R10；已知问题编号 K1–K5（第 14 节）。本版对原文的修正、合并与待确认事项汇总于**附录 A**。产品显示名为 **RouteFence（线路围栏）**；工程标识符（`RouteGuard.app`、`RouteGuardDaemon`、`managed-apps` 等）暂不改动，术语对照见 3.1。
+> 阅读指引：需求编号 R1–R10；已知问题与改造编号 K1–K6（第 14 节）。本版对原文的修正、合并与版本变更汇总于**附录 A**。产品显示名为 **RouteFence（线路围栏）**；工程标识符（`RouteGuard.app`、`RouteGuardDaemon`、`managed-apps`、`wgOutboundName` 等）保持向后兼容，术语对照见 3.1。
 
 ---
 
@@ -10,20 +10,20 @@
 
 ### 1.1 背景
 
-在 macOS 上，WireGuard 已作为 Clash 客户端（FlClash / Clash Verge Rev，底层均为 Mihomo 内核）的指定出站节点接入。部分应用会自行切换出口节点、故障后回退直连，或使用自带 DoH / QUIC 绕过普通系统代理，导致出口 IP 漂移或暴露本地真实网络。
+在 macOS 上，各类专属代理节点（如 WireGuard、VLESS / Reality、VMess、Shadowsocks、Trojan、Hysteria2、TUIC、AnyTLS、SOCKS5 等）已作为 Clash 客户端（FlClash / Clash Verge Rev，底层均为 Mihomo 内核）的指定出站节点接入。部分应用会自行切换出口节点、故障后回退直连，或使用自带 DoH / QUIC 绕过普通系统代理，导致出口 IP 漂移或暴露本地真实网络。
 
-RouteFence 的目标：为选定应用围出一条**不可回退**的专属 WireGuard 线路。围栏内的应用只能经这条线路通行；线路、VPN 或规则任一失效时，围栏封闭（断网）而不是放行；围栏外的应用不受影响。模型详见 3.1。
+RouteFence 的目标：为选定应用围出一条**不可回退**的专属代理线路（不限于 WireGuard，支持任意独立代理叶子节点）。围栏内的应用只能经这条线路通行；线路、VPN 或规则任一失效时，围栏封闭（断网）而不是放行；围栏外的应用不受影响。模型详见 3.1。
 
 ### 1.2 需求（红线）
 
 | 编号 | 需求 | 状态 |
 | --- | --- | --- |
-| **R1** | **专属线路，不回退。** 所有围栏内应用遵循同一策略：VPN 与专属线路开启时，其全部流量（TCP、UDP/QUIC、DNS）仅经指定的 WireGuard 出站，不走本地直连，也不经过可回退的策略组。该目标受第 7 节技术边界约束，并存在已知漏匹配缺口 K1。 | 已实现（含缺口 K1） |
+| **R1** | **专属线路，不回退。** 所有围栏内应用遵循同一策略：VPN 与专属线路开启时，其全部流量（TCP、UDP/QUIC、DNS）仅经指定的**独立代理叶子节点**（支持 WireGuard、VLESS、VMess、Shadowsocks、Trojan、Hysteria2、TUIC、AnyTLS、SOCKS5 等任意代理协议；禁止可回退策略组及 `DIRECT` / `REJECT` / `PASS` / `COMPATIBLE` 等内建伪出站），不走本地直连，也不经过可回退的策略组。该目标受第 7 节技术边界约束，进程名补齐见 K1。 | 已实现（含 K1 / K5 更新） |
 | **R2** | **保护失效时只断网，不冻结、不强退。** 关闭 VPN、未启动 VPN、Clash 内核异常退出、误切非 `Rule` 模式或置顶规则失效时，围栏内应用保持运行、窗口可正常操作，仅处于无网络状态；VPN 恢复后自动切回专属线路。任何设置下均不使用 `SIGSTOP` 冻结，也不强退应用（遗留的 `quit` / `freeze` 策略已决定移除，见 K5）。 | 已实现（遗留策略清理见 K5） |
 | **R3** | **只封闭围栏内应用。** 断网保护仅作用于已加入围栏的应用；未加入围栏的应用与 Clash 客户端自身不被 RouteFence 阻断——VPN 关闭时走本地网络，VPN 开启时按用户原有 Clash 规则联网。将应用移出围栏或关闭围栏总开关时，立即刷新系统 DNS 缓存，使应用立刻恢复联网，不因残留 Fake-IP 卡死。 | 已实现 |
 | **R4** | **断网守护内置，无常驻服务。** 不安装后台常驻 `LaunchDaemon`；守护引擎随 `RouteGuard.app` 启停——关闭主窗口后由菜单栏继续防护，`Cmd+Q` 退出主应用时自动卸载覆盖路由并洁净退出，无孤儿进程与残留配置。首次启用内置断网保护、以及守护二进制随应用更新后，需一次管理员授权，可在设置中一键撤销。 | 已实现 |
-| **R5** | **同时支持 FlClash 与 Clash Verge Rev。** 适配两者（含 Verge Service Mode 的 Unix Socket 控制口与内联规则集）；Verge 重建配置、切换订阅或重启后，通过全局脚本与 `Merge.yaml` 自愈置顶规则；退出并重开 `RouteGuard.app` 后自动恢复监控、重连内核并更新守护布防。 | 已实现 |
-| **R6** | **实时感知 VPN 状态且防误报。** 基于控制口探测（500ms 同步）、系统活跃 `utun` 接口及守护侧内核 `PF_ROUTE` 事件，实时判定 VPN 与规则状态，准确区分「VPN 已开 · 规则未生效」与「VPN 已关 · 围栏封闭中」；配置重载窗口及纯 WireGuard 叶子出站的瞬时测速超时不触发「线路已断」假告警。 | 已实现 |
+| **R5** | **同时支持 FlClash 与 Clash Verge Rev，且稳定读取代理出站。** 适配两者（含 Verge Service Mode Socket、Sidecar `external-controller-unix` 与 HTTP Loopback 控制口，以及内联规则集）；支持按存活客户端自动探测并实时刷新最新密钥，稳定读取 `/proxies`（及必要时合并 `/providers/proxies`）出站节点，并在手动刷新失败时明确展示错误与排查原因（见 K6）；Verge 重建配置、切换订阅或重启后，通过全局脚本与 `Merge.yaml` 自愈置顶规则；退出并重开 `RouteGuard.app` 后自动恢复监控、重连内核并更新守护布防。 | 已实现（含 K6 强化） |
+| **R6** | **实时感知 VPN 状态且防误报。** 基于控制口探测（500ms 同步）、系统活跃 `utun` 接口及守护侧内核 `PF_ROUTE` 事件，实时判定 VPN 与规则状态，准确区分「VPN 已开 · 规则未生效」与「VPN 已关 · 围栏封闭中」；配置重载窗口及纯代理叶子出站的瞬时测速超时不触发「线路已断」假告警。 | 已实现 |
 | **R7** | **零配置、可观测、可验证。** 只需添加 `.app` 并开启「加入围栏」，无需改动应用自身代理配置；除本机回环与防自环的 WireGuard 服务端 `/32` 直连规则外，默认无直连例外（局域网可按需放行）；提供分应用流量统计（今日 / 近 7 天 / 近 30 天）、实时连接监控、出口 IP 探针、旁路直连巡检与告警。 | 已实现 |
 | **R8** | **最小权限与标准分发。** 基础分流与统计无需管理员授权，仅内置断网保护需一次授权；对 Clash 配置仅在首次修补时保留单一 `.routeguard.bak` 初始备份；支持标准 `.app` 与压缩 `.dmg` 分发。 | 已实现 |
 | **R9** | **菜单栏图标常驻。** 休眠 / 唤醒、网络切换、内核重启及后台循环（旁路巡检、告警刷新等）期间，菜单栏图标与状态始终可见可用；主进程不得因后台任务崩溃（崩溃即图标消失，守护随主进程退出，围栏内应用失去断网兜底）。 | **待实现**（见 K2） |
@@ -38,7 +38,8 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属 Wire
 | **关 / 未开 VPN 时仅断围栏内应用**（R2、R3） | 既要拦住按路径 + 进程名识别的 TCP/UDP/QUIC，又不能让围栏外应用与 Clash 自身断网；升级或重启不得留下孤儿进程 / 401 端口冲突 | `RouteGuardDaemon`（非驻留 `setuid` 子进程、`O_CLOEXEC`、`daemon.lock`、IPC `shutdown`、401 清理抢占进程）+ `GuardianConfigGenerator`（放行 Clash / Verge，`PROCESS-PATH-REGEX` + `PROCESS-NAME-REGEX` → `REJECT`，`MATCH,DIRECT`） | VPN 关闭后 Safari / 终端 / Clash 正常本地联网；围栏内应用窗口不卡顿、不关闭，但完全无法联网；无孤儿 `mihomo` |
 | **实时检测 VPN 开 / 关与精准提示**（R6） | 不能只看 `tun.enable` 字段（会造成假在线）；规则未就绪时也要反映 TUN 真实开关，避免界面持续误报「VPN 已关」 | `BypassInspector.isTUNInterfaceActive`（排除守护自用 TUN，核验真实 `utun`）+ `WatchdogService.liveVPNStatus()`（每 500ms 同步 UI）+ `CoreProcessMonitor`（`ps -axo pid=,args=`） | 开关 FlClash / Clash Verge VPN 后 1s 内状态灯与横幅切换；准确区分「VPN 已开 · 规则未生效」与「VPN 已关」 |
 | **移出围栏后立即恢复本地联网**（R3） | 关闭总开关或单应用开关后，`mDNSResponder` / 应用仍可能缓存旧 `198.18.x.x` Fake-IP；Clash 离线时不得弹出控制口连接失败的误报 | `GuardianDaemon`（停用应用、关闭总开关、离开阻断时调用 `flushSystemDNSCache()`）+ `AppCoordinator`（离线切换期间抑制 Clash API 报错） | VPN 关闭状态下关掉某个应用或总开关，无需重启系统或手动清缓存即可立刻本地联网 |
-| **防误报与过渡期静默保护**（R6） | `PUT /configs` 重载期间 Mihomo 暂停控制器并返回 `504`；WireGuard 握手瞬间超时；规则切换后异步断连窗口易触发假 `off_route` | `WatchdogService`（重载窗口及其后 6s 冷却内不测速；仅可回退策略组触发 `lineDownBlocked`，纯 WG 叶子超时不断线）+ `AppCoordinator` / `TrafficCollector`（重载期间及其后 2.5s 抑制瞬时 `off_route` 告警） | 正常开关 VPN 或切换围栏成员期间，不出现误报「线路已断」断网，也不出现旧连接 `off_route` 刷屏 |
+| **稳定读取 Clash 代理与多协议叶子节点选择**（R1、R5） | 需同时兼容 FlClash 与 Clash Verge Rev（Service Socket、`external-controller-unix`、HTTP loopback）；客户端重启或切换模式后控制口与随机 `secret` 可能变更；系统代理不应劫持本机控制口；需支持 WireGuard/VLESS/VMess/SS/Trojan/Hysteria2/TUIC 等任意代理叶子节点，同时拦截策略组与 `DIRECT`/`REJECT`/`PASS`/`COMPATIBLE` | `ClashConfigDiscovery`（支持 `external-controller-unix` 与存活客户端优先探测）+ `ClashAPIClient`（显式关闭 HTTP/HTTPS/SOCKS 系统代理字典）+ `AppCoordinator.refreshProxies`（实时重读 `secret`、401/连接失败自动重探测重试、手动刷新显式报错、合并 `/providers/proxies`）+ `ClashProxyInfo.isSelectableProxyLeaf` | 在 FlClash / Clash Verge Rev 运行状态下，设置页与向导均可一键稳定读取全部代理节点；可选择 WireGuard、VLESS 等任意非策略组叶子节点；策略组与 `DIRECT`/`REJECT` 仍标红禁止 |
+| **防误报与过渡期静默保护**（R6） | `PUT /configs` 重载期间 Mihomo 暂停控制器并返回 `504`；代理节点握手瞬间超时；规则切换后异步断连窗口易触发假 `off_route` | `WatchdogService`（重载窗口及其后 6s 冷却内不测速；仅策略组/内建伪出站/缺失节点触发 `lineDownBlocked`，纯代理叶子超时不断线）+ `AppCoordinator` / `TrafficCollector`（重载期间及其后 2.5s 抑制瞬时 `off_route` 告警） | 正常开关 VPN 或切换围栏成员期间，不出现误报「线路已断」断网，也不出现旧连接 `off_route` 刷屏 |
 | **最小权限与 `.dmg` 分发**（R4、R8） | 基础功能零提权弹窗；仅内置断网保护需一次授权且可撤销；DMG / Translocation 下提示移入「应用程序」 | `GuardianInstaller`（非 TCC 临时目录暂存校验；随 App 启停，无 LaunchDaemon）+ `AppBundleEnvironment`（`requiresRelocationToApplications` 仅限制开机自启）+ `scripts/build-app.sh` / `build-dmg.sh` | 未授权守护时分流、统计与探针仍可用；授权后单次弹窗完成；`build-dmg.sh` 产出的压缩 DMG 验证通过且签名完整 |
 | **菜单栏图标常驻**（R9，**待实现**） | 主进程不得因后台任务崩溃；崩溃现状与排查见 K2 | 见 K2 | 合盖 30 分钟后唤醒、连续开关 VPN 各 10 次，菜单栏图标不消失；`~/Library/Logs/DiagnosticReports` 不再新增 `RouteGuard` 崩溃报告 |
 | **程序坞与 ⌘Tab 可见**（R10，**待实现**） | 当前 `Info.plist` 含 `LSUIElement=true`；改为常规应用后须保留关窗后台运行与 `Cmd+Q` 洁净退出 | 见 K3 | 启动后 Dock 与 ⌘Tab 均可见；关闭主窗口后菜单栏图标仍在、防护不中断；`Cmd+Q` 后无残留守护进程与路由 |
@@ -81,17 +82,17 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属 Wire
 
 **围栏 = 一条专属线路 + 一组围栏内应用 + 失效即封闭的边界。**
 
-- **边界三层**：专属线路（指定的 WireGuard 叶子出站）、围栏规则集（置顶的 `managed-apps-block` / `managed-apps`）、围栏守护（VPN 关闭 / 规则失效时的兜底封闭）。
+- **边界三层**：专属线路（指定的独立代理叶子出站，支持 WireGuard、VLESS、VMess、SS、Trojan、Hysteria2 等任意代理协议）、围栏规则集（置顶的 `managed-apps-block` / `managed-apps`）、围栏守护（VPN 关闭 / 规则失效时的兜底封闭）。
 - **围栏内应用**只能经专属线路通行；**围栏外应用**不受 RouteFence 影响（VPN 关闭时走本地，VPN 开启时按原有 Clash 规则）。
 - **围栏三态**：
   - **专线通行**：线路与规则正常，围栏内应用的流量只走专属线路。
-  - **围栏封闭**：线路开关关闭、出站被改为策略组 / 非 WireGuard 类型、VPN 关闭或规则失效时，围栏内应用断网，但不冻结、不强退。
+  - **围栏封闭**：线路开关关闭、出站被改为策略组或内建伪出站（`DIRECT` / `REJECT` 等）、VPN 关闭或规则失效时，围栏内应用断网，但不冻结、不强退。
   - **围栏撤除**：应用移出围栏或围栏总开关关闭，恢复默认网络。
 - **设计不变式**：
   - **F1 失效即封闭**：任一边界失效都封闭围栏，绝不放行到本地直连（对应 R1、R2）。
   - **F2 只围围栏内**：封闭仅作用于围栏内应用及其子进程，围栏外应用与 Clash 客户端不受影响（R3）。
   - **F3 封闭不伤应用**：窗口保持可操作，仅无网络（R2）。
-  - **F4 无回退**：专属线路不得是策略组或非 WireGuard 出站（R1）。
+  - **F4 无回退**：专属线路必须是具体的独立代理叶子节点，不得是可回退策略组或 `DIRECT` / `REJECT` / `PASS` / `COMPATIBLE` 等内建伪出站（R1）。
   - **F5 状态可见**：围栏状态在菜单栏持续可见（R6、R9）。
 
 **术语对照**（界面与文档用左列；代码、配置、数据库沿用右列，暂不改动）：
@@ -110,10 +111,10 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属 Wire
 
 | 概念 | 说明 |
 | --- | --- |
-| **指定专属线路** | Clash 中具体的 WireGuard 出站节点（如 `US-Oregon-WG`），必须为 WireGuard 类型的叶子节点；**禁止**选择 `Selector` / `Fallback` / `URLTest` / `LoadBalance` 等可回退策略组，以及 `DIRECT` / `REJECT` 等非 WireGuard 出站。 |
+| **指定专属线路** | Clash 中具体的独立代理叶子节点（如 `US-Oregon-WG`、`US-Oregon-Reality` 等，支持 WireGuard、VLESS、VMess、Shadowsocks、Trojan、Hysteria2、TUIC、AnyTLS、SOCKS5、HTTP 等任意非策略组代理协议）；**禁止**选择 `Selector` / `Fallback` / `URLTest` / `LoadBalance` / `Relay` 等可回退策略组，以及 `DIRECT` / `REJECT` / `REJECT-DROP` / `PASS` / `PASS-RULE` / `COMPATIBLE` 等内建伪出站。底层配置字段仍沿用 `wgOutboundName` 保持兼容。 |
 | **围栏内应用（ManagedApp）** | 加入围栏（`enabled = true`）的应用，以 `.app` 包路径唯一标识（`bundle_path`），可附加包外 Helper / CLI 路径（`extraPaths`）。 |
 | **围栏总开关（`masterEnabled`）** | 顶层开关。开启时围栏内应用受专属线路与断网保护约束；关闭时清空围栏规则、暂停断网守护并刷新系统 DNS 缓存，围栏内应用立即恢复默认网络。 |
-| **专属线路开关（`lineEnabled`）** | 控制已启用围栏内应用的统一流向（底层为 `!blockAllManaged`）：`true`（默认）= 强制走指定 WireGuard 出站；`false` = 主动关闭线路，所有围栏内应用在 Clash 内立即切入 `REJECT` 断网，绝不回退本地。 |
+| **专属线路开关（`lineEnabled`）** | 控制已启用围栏内应用的统一流向（底层为 `!blockAllManaged`）：`true`（默认）= 强制走指定的独立代理叶子出站；`false` = 主动关闭线路，所有围栏内应用在 Clash 内立即切入 `REJECT` 断网，绝不回退本地。 |
 | **双规则集（Rule Providers）** | `managed-apps`（指向 WireGuard 出站）与 `managed-apps-block`（指向 `REJECT`）；`RULE-SET,managed-apps-block,REJECT` 必须严格排在 `RULE-SET,managed-apps,<WG>` 之前。 |
 | **围栏守护（Guardian，内置断网守护）** | 打包于 `RouteGuard.app/Contents/Helpers/` 的 `RouteGuardDaemon` + 内置 `mihomo` 引擎，仅在 VPN 离线 / 异常时接管路由并阻断围栏内应用，VPN 正常时完全让权。 |
 
@@ -148,7 +149,7 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属 Wire
    - 规则文件放在 FlClash `SAFE_PATHS` 目录内（`~/Library/Application Support/com.follow.clash/routeguard-managed-apps*.yaml`），并同步写入 FlClash 生成的哈希 provider 路径（`profiles/providers/<id>/rules/<md5>`）。
    - 支持一键修补 `config.yaml` 与活动 profile（自动备份 `.routeguard.bak`），通过 `PUT /configs?force=true` 热重载并刷新规则集。
 2. **Clash Verge Rev 控制接口模式（`vergeController`）**
-   - 自动识别 Sidecar 模式（loopback HTTP）与 Service 模式（Unix Socket `unix:///var/run/clash-verge-service/users/<uid>/verge-mihomo.sock`）。
+   - 自动识别 Service 模式（Unix Socket `unix:///var/run/clash-verge-service/users/<uid>/verge-mihomo.sock`）、Sidecar Unix Socket 模式（配置中的 `external-controller-unix`，如 `/var/folders/.../T/verge-mihomo.sock`）与 Sidecar HTTP 模式（loopback `external-controller`），按「Service Socket → 存在的 `external-controller-unix` → HTTP loopback」顺序探测。
    - 采用 `type: inline` 内联规则集，经 `PUT /configs?force=false` 热重载，规避 Service 模式的 `SAFE_PATHS` 限制；重载时对齐当前运行中的 `tun.enable`，避免误开关 TUN，并在重载后校验规则。
    - **持久化自愈**：由于 Verge 2.x 会忽略 `Merge.yaml` 中的 `prepend-rules`，置顶规则须由全局脚本写入。自动修补 `profiles/Merge.yaml`（内联 rule-providers 与 DNS 配置，YAML 采用 0 空格缩进防折叠）、`profiles/Script.js`（把用户原有 `main` 包装为 `__rgUserMain`，在每次重启、切换配置或开关 TUN 时重新置顶 `managed-apps-block` 与 `managed-apps`）以及 `dns_config.yaml`。
 3. **独立 Mihomo 内核模式（`standaloneCore`）**：仅在枚举与配置层预留，**尚未实现**。
@@ -250,9 +251,9 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属 Wire
    - 不轻信 Clash `/configs` 返回的 `tun.enable: true`（FlClash 点击停止 VPN 时可能保留该字段为 `true`，但内核 `utun` 网卡已销毁）。
    - 通过 `getifaddrs()` 实时扫描系统活跃 `utun` 接口并排除守护自用地址（`198.20.0.1` / `fdfe:dcba:9877::1`）；同时校验 `coreReachable`（连续 2 次失败判定失联）、`tunEnabled`、`mode == "rule"` 与置顶规则有效性；内核进程由 `CoreProcessMonitor`（`ps -axo pid=,args=`）监测。
 2. **出站安全校验与延迟探测**
-   - 定期调用 Clash `/proxies/<wgOutbound>/delay` 探测指定 WireGuard 出站连通性（`gstatic` + `cp.cloudflare.com` 双源、5000ms 超时）；配置热重载期间及结束后 6 秒内抑制探测，避免 Mihomo `PUT /configs` 暂停控制器返回 `HTTP 504` 造成误判。
-   - 只有当目标出站**不是非策略组的 WireGuard 叶子节点**（如被改成 `Selector` / `Fallback` 等存在回退直连风险的策略组，或 `DIRECT` 等非 WireGuard 出站）时，才触发 `lineDownBlocked`，将围栏内应用切入 `managed-apps-block → REJECT` 并关闭已有连接。
-   - 若出站本身是纯 WireGuard 叶子节点，测速超时只记录延迟警告、不断线——流量只会走该隧道或超时，不存在回退本地直连的可能。
+   - 定期调用 Clash `/proxies/<outbound>/delay` 探测指定代理叶子出站连通性（`gstatic` + `cp.cloudflare.com` 双源、5000ms 超时）；配置热重载期间及结束后 6 秒内抑制探测，避免 Mihomo `PUT /configs` 暂停控制器返回 `HTTP 504` 造成误判。
+   - 只有当目标出站**缺失，或被改为可回退策略组**（`Selector` / `Fallback` / `URLTest` / `LoadBalance` / `Relay` 等），**或被改为内建直连/放行/阻断伪出站**（`DIRECT` / `REJECT` / `REJECT-DROP` / `PASS` / `PASS-RULE` / `COMPATIBLE`）时，才触发 `lineDownBlocked`，将围栏内应用切入 `managed-apps-block → REJECT` 并关闭已有连接。
+   - 若出站本身是合规的独立代理叶子节点（WireGuard、VLESS、VMess、Shadowsocks、Trojan、Hysteria2 等任意协议），测速超时只记录延迟警告、不断线——流量只会走该代理节点或超时，不存在回退本地直连的可能。
 3. **保护失效处理策略（`CoreDownAction`）**
    - **`blockNetwork`（默认，守护断网保护）**：由内置 `RouteGuardDaemon` 接管，切断围栏内应用的本地连接；应用不退出、界面不冻结、其他应用正常联网。
    - **`disconnectOnly`（备选，保护较弱）**：仅关闭 Clash 存量连接并告警，无法拦住关 VPN 后的新直连，仅供明确不需要断网守护的场景使用。
@@ -339,8 +340,8 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属 Wire
 ## 9. 关键用户流程
 
 1. **首次配置（向导 / 设置）**
-   - 自动探测本机运行的 FlClash 或 Clash Verge Rev，读取控制接口与密钥。
-   - 选择指定的 WireGuard 叶子出站，填写预期出口 IP。
+   - 自动探测本机正在运行的 FlClash 或 Clash Verge Rev，读取控制接口（HTTP loopback / Service Socket / `external-controller-unix`）与最新密钥。
+   - 从 Clash 实时读取代理出站列表，选择指定的**独立代理叶子出站**（支持 WireGuard、VLESS、VMess、Shadowsocks、Trojan、Hysteria2 等任意代理协议），填写预期出口 IP。
    - 执行「一键修补 / 配置」，写入双规则集声明与置顶规则，并运行出口探针验证。
    - 如需「关 VPN / 未开 VPN 时也不走本地连接」，点击「启用内置断网保护」，完成一次性管理员授权。
 2. **添加应用并加入围栏**
@@ -372,7 +373,7 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属 Wire
   - 「应用」页（`AppsView` / `AppDetailView`）：单应用「加入围栏」开关、当前出站、实时连接列表、流量趋势图、目标主机 Top 10、额外路径配置。
   - 「统计」页（`StatsView`）：全应用流量汇总与趋势，切换今日 / 近 7 天 / 近 30 天，支持一键清空统计。
   - 「验证与告警」页（`DiagnosticsView`）：健康巡检项、一键修复规则、出口 IP 探针、旁路直连巡检、历史告警列表。
-  - 「设置」页（`SettingsView`）：客户端接入模式与自动读取、WireGuard 出站选择（自动标红策略组）、预期出口 IP、保护失效策略（「守护断网保护」/「仅断开连接」，默认前者）、内置断网保护的授权 / 更新 / 撤销、局域网放行、开机自启、覆写片段复制。
+  - 「设置」页（`SettingsView`）：客户端接入模式与自动读取（切换客户端时同步更新控制口与密钥）、专属代理叶子出站选择（支持任意非策略组代理协议，自动标红并禁止策略组与 `DIRECT` / `REJECT` 等内建伪出站，刷新失败显式提示原因）、预期出口 IP、保护失效策略（「守护断网保护」/「仅断开连接」，默认前者）、内置断网保护的授权 / 更新 / 撤销、局域网放行、开机自启、覆写片段复制。
 
 ---
 
@@ -425,7 +426,8 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属 Wire
 6. **（M3.6）稳定性**：合盖 30 分钟后唤醒、连续开关 VPN 各 10 次，菜单栏图标不消失，无新增崩溃报告（K2）。
 7. **（M3.6）Dock / ⌘Tab**：可见；关闭主窗口后后台防护不中断；`Cmd+Q` 后无残留（K3）。
 8. **（M3.7）进程名漏匹配**：构造「路径无法解析、仅能解析进程名」的围栏内应用连接，VPN 开启时不得落入 `DIRECT`（K1）。
-9. **（M3.6）出站类型校验**：把指定出站改为 `DIRECT`、策略组或其他非 WireGuard 类型时，围栏内应用切入 `REJECT` 并告警；代码中不再存在对围栏内应用的 `SIGSTOP` / `SIGKILL` 调用（K5）。
+9. **（M3.6 / M3.9）出站类型校验**：选择 WireGuard、VLESS、Trojan、Hysteria2 等任意独立代理叶子节点均允许保存与修补；把指定出站改为 `DIRECT`、`REJECT`、`PASS`、`COMPATIBLE` 或策略组时，设置页标红拦截，运行期围栏内应用切入 `REJECT` 并告警；代码中不再存在对围栏内应用的 `SIGSTOP` / `SIGKILL`（针对围栏内应用）调用（K5）。
+10. **（M3.9）Clash 代理读取**：FlClash 运行时、Clash Verge Rev（Service Mode / Sidecar `external-controller-unix` / HTTP）运行时、或双客户端同时安装但仅启动其一时，打开设置页/向导或切换客户端模式均可自动读取全部代理节点（含 Provider 节点）；密钥刷新或 401 时可自动重读并恢复，离线时手动点击「刷新出站」清晰显示失败原因（K6）。
 
 ---
 
@@ -438,9 +440,10 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属 Wire
 | **M2** | SQLite 流量统计采集、趋势图、Top 10 主机、应用详情 | 已完成 |
 | **M3** | 看门狗、线路健康自动断网、出口探针、旁路巡检、Clash Verge 深度持久化 | 已完成 |
 | **M3.5** | 内置无 VPN 断网守护（`RouteGuardDaemon` + `gvisor` TUN 拆分路由），取代冻结方案；DMG 打包 | 已完成（v0.1.0） |
-| **M3.6** | 稳定性与可见性：修复后台巡检崩溃致菜单栏图标消失（R9 / K2）；Dock 与 ⌘Tab 可见（R10 / K3）；清理遗留 `quit` / `freeze` 策略并加强出站类型校验（K5） | 待实现 |
-| **M3.7** | Clash 侧规则集补齐进程名规则（K1） | 待实现（已确认，与 K2 同为最高优先级） |
-| **M3.8** | 围栏化改造：App 显示名、菜单栏 / 窗口标题、设置项与向导文案、状态徽章（`专线通行` / `围栏封闭` / `已移出围栏`）改用围栏术语；工程标识符（bundle id、二进制名、磁盘路径、数据库名）保持不变 | 待实现 |
+| **M3.6** | 稳定性与可见性：修复后台巡检崩溃致菜单栏图标消失（R9 / K2）；Dock 与 ⌘Tab 可见（R10 / K3）；清理遗留 `quit` / `freeze` 策略并加强出站类型校验（K5） | 已实现（真机 24h 观察待补） |
+| **M3.7** | Clash 侧规则集补齐进程名规则（K1） | 已实现 |
+| **M3.8** | 围栏化改造：App 显示名、菜单栏 / 窗口标题、设置项与向导文案、状态徽章（`专线通行` / `围栏封闭` / `已移出围栏`）改用围栏术语；工程标识符（bundle id、二进制名、磁盘路径、数据库名）保持不变 | 已实现 |
+| **M3.9** | 多协议代理叶子节点支持（放开非 WireGuard 协议限制，仍禁止策略组与内建伪出站，见 K5 更新）与 Clash 代理读取可靠性修复（`external-controller-unix`、模式切换同步地址、密钥热刷新与自动重探测、显式报错、Provider 节点合并，见 K6） | 进行中（v1.4 新增） |
 | **M4** | 评估 Apple NetworkExtension，实现系统层按应用身份的阻断 | 待评估 |
 
 ---
@@ -475,11 +478,25 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属 Wire
 
 曾有未完成的 `BypassInspectorScanTests`（`@MainActor` 隔离导致编译不通过，且断言恒真），已移出测试目录，暂存于 `dist/wip/`（不入库），测试套件恢复为 56 项全部通过。需重写为隔离正确的版本，覆盖「`health` 被看门狗替换期间 `BypassInspector.scan` 读取 `tunAddresses`」场景，与 K2 联动。
 
-### K5　遗留策略清理与出站类型校验（R1、R2）
+### K5　遗留策略清理与多协议叶子出站校验（R1、R2）
 
 - **移除 `quit` 与 `freeze`**：删除 `CoreDownAction` 对应分支、`ProcessController` 中 `SIGTERM` / `SIGKILL` / `SIGSTOP` / `SIGCONT` 相关逻辑、「临时放行」入口、`已冻结` 徽章及设置页相关文案；保留 `isProtectedSystemOrClashPath`。数据库中已保存的 `onCoreDown = quit / freeze` 迁移为 `block_network`；同步调整涉及这些策略的测试用例。
-- **出站类型校验**：指定出站必须是 WireGuard 类型的叶子节点，`DIRECT`、`REJECT`、其他类型及策略组一律拒绝——设置页选择时过滤并标红，看门狗运行期持续校验，不符合时切入 `managed-apps-block → REJECT` 并告警。当前代码是否已校验类型需核对，缺失则补齐。
+- **出站类型校验（v1.4 放宽协议范围）**：允许选择 Clash 中**任意具体的独立代理叶子节点**（包括 `WireGuard`、`VLESS`、`VMess`、`Shadowsocks`、`Trojan`、`Hysteria` / `Hysteria2`、`TUIC`、`AnyTLS`、`SOCKS5`、`HTTP`、`SSH`、`Snell` 等非策略组真实代理节点），不再限定只能选 `WireGuard`。同时严格保持防回退红线：**禁止**所有策略组（`Selector` / `Fallback` / `URLTest` / `LoadBalance` / `Relay` 及含非空 `all` 的组节点）以及所有内建伪出站（`DIRECT` / `REJECT` / `REJECT-DROP` / `PASS` / `PASS-RULE` / `COMPATIBLE`）——设置页与向导标红禁止选择，看门狗运行期持续校验，不合规时切入 `managed-apps-block → REJECT` 并告警。
 - **验收**：见 12.3 第 9 项。
+
+### K6　无法从 Clash 稳定读取代理出站（R5，v1.4 新增）
+
+- **现象与成因**：
+  1. `ClashConfigDiscovery.discoverClashVerge()` 未读取 `clash-verge.yaml` / `config.yaml` 中的 `external-controller-unix`（Sidecar Unix Socket 路径），当 `external-controller` 为空字符串时回退到不可达的 `http://127.0.0.1:9097`。
+  2. 设置页切换 FlClash / Clash Verge Rev 模式时，未同步更新 `clashAPIURL` 为目标客户端控制口，导致跨客户端 `401 Unauthorized` 或连接失败。
+  3. 手动点击「刷新出站」时，若 `clashClient` 持有客户端重启前的旧随机 `secret` 或地址，未自动重读最新配置与探测存活客户端；且 `refreshProxies` 对 `networkError` / `timeout` 做了静默吞错，导致界面空白且无错误提示。
+  4. `URLSession` 本机请求需显式禁用 HTTP/HTTPS/SOCKS 代理字典，防止系统代理拦截回环控制口；同时应兼容合并 `/providers/proxies` 中的节点（如部分内核配置仅在 provider 中列出）。
+- **修复方向**：
+  - `ClashConfigDiscovery` 补齐 `external-controller-unix` 识别；启动与自动发现优先选择**当前进程正在运行且控制口可达**的客户端。
+  - 切换客户端接入模式时自动同步目标客户端的控制口地址与密钥。
+  - `AppCoordinator.refreshProxies` 每次刷新前同步最新配置密钥；遇 `401` 或连接失败时自动重新探测存活客户端并重试一次；用户主动刷新（`silent == false`）始终显式展示错误原因（含当前尝试的控制口地址）；必要时合并 `/providers/proxies` 节点。
+  - `ClashAPIClient` 显式关闭 `HTTPEnable` / `HTTPSEnable` / `SOCKSEnable` 系统代理配置。
+- **验收**：见 12.3 第 10 项，并在 `ClashValidationTests` 中补充 `external-controller-unix`、多协议叶子出站与 `/providers/proxies` 解析用例。
 
 ---
 
@@ -550,7 +567,7 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属 Wire
 ### A.4 已按推荐采纳的决定
 
 1. 彻底移除 `quit` / `freeze` 遗留策略（含 `已冻结` 徽章、「临时放行」入口及红色横幅中的「应急放行」），R2 不再限定于默认策略（K5）。
-2. 指定出站强制为 WireGuard 类型的叶子节点，`DIRECT` 等其他类型一律拒绝（K5）。
+2. 指定出站从「仅 WireGuard 叶子节点」调整为「任意非策略组、非内建伪出站的独立代理叶子节点」（见 A.6 与 K5），`DIRECT` / `REJECT` / `PASS` / `COMPATIBLE` 及策略组仍一律拒绝。
 3. K1（Clash 侧补进程名规则）列为 M3.7，与 K2 同为最高优先级。
 4. K2 的排查建议与不少于 24 小时的连续运行观察纳入验收。
 5. 徽章与横幅定义：`线路异常` 指线路开启且 VPN 在线时出现偏离连接或未解除的旁路告警；红色「保护失效」仅在断网守护未生效时出现，守护已接管时显示紫色（第 3、10 节）。实现是否一致需在回归中核对。
@@ -563,3 +580,8 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属 Wire
 - **理解**：将产品从「应用管控」重新定位为「围栏」，即围栏内应用只能经专属线路通行、边界失效即封闭。若你指的是别的含义，告诉我，我再调整。
 - **推荐决策**：显示名定为 RouteFence（线路围栏）；全文「受管应用 / 纳入管控 / 管控总开关」统一改为「围栏内应用 / 加入围栏 / 围栏总开关」；状态徽章改为 `专线通行` / `围栏封闭` / `已移出围栏`；新增 3.1 围栏模型与不变式 F1–F5。
 - **不改的部分**：功能与实现不变；工程标识符与磁盘路径保持不变（原因见第 15 节），作为 M3.8 仅做显示名与文案层面的改造。
+
+### A.6 多协议代理叶子节点与 Clash 代理读取强化（v1.4）
+
+- **放开代理协议类型限制**：用户反馈当前只能选择 WireGuard 节点，无法选择 VLESS / Reality、VMess、Shadowsocks、Trojan、Hysteria2 等其他协议节点。v1.4 将专属线路合规条件调整为「任意独立的非策略组、非内建伪出站代理叶子节点」，在保留 F4「绝不回退策略组或直连」不变式的前提下支持全部 Clash 代理协议（详见 R1、3.2、6.4、K5）。
+- **修复无法从 Clash 读取代理问题**：纳入 K6 与 M3.9，覆盖 Clash Verge `external-controller-unix` 识别、双客户端存活探测优先、切换客户端模式自动同步控制口与密钥、`401`/离线自动重探测重试、显式关闭系统代理字典、合并 `/providers/proxies` 节点以及手动刷新失败的明确报错提示。

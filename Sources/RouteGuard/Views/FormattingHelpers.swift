@@ -137,8 +137,9 @@ public struct AppIconView: View {
     }
 }
 
-/// K5 专属 WireGuard 叶子出站选择器（在 SettingsView 与 OnboardingWizardView 共享）：
-/// 策略组与非 WireGuard 节点一律标红说明并禁止选作有效出站。
+/// K5 / v1.4 专属代理叶子出站选择器（在 SettingsView 与 OnboardingWizardView 共享）：
+/// 支持 WireGuard / VLESS / VMess / Shadowsocks / Trojan / Hysteria2 / TUIC / SOCKS5 等任意非策略组代理叶子节点；
+/// 策略组与内建伪出站（DIRECT / REJECT / PASS / COMPATIBLE）一律标红说明并禁止选作有效出站。
 public struct WireGuardOutboundPickerSection: View {
     @Binding public var outboundName: String
     public let proxies: [ClashProxyInfo]
@@ -152,7 +153,7 @@ public struct WireGuardOutboundPickerSection: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                TextField("输入或从下方选择 WireGuard 叶子出站名", text: $outboundName)
+                TextField("输入或从下方选择独立代理叶子出站名（如 WireGuard / VLESS / Trojan 等）", text: $outboundName)
                     .textFieldStyle(.roundedBorder)
 
                 Button {
@@ -185,18 +186,18 @@ public struct WireGuardOutboundPickerSection: View {
             }
 
             if proxies.isEmpty {
-                Text("尚未从 Clash 控制口获取到出站列表（请确认 Clash 正在运行后点击「刷新出站」，也可先手动输入节点名称）。")
+                Text("尚未从 Clash 控制口获取到代理列表（请确认 FlClash / Clash Verge Rev 正在运行后点击「刷新出站」或上方「自动读取客户端配置」）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("检测到的出站节点（仅绿色 WireGuard 叶子节点可选，红色策略组 / 非 WG 节点禁止使用）")
+                        Text("检测到的出站节点（绿色独立代理节点均可选，红色策略组 / 内建直连阻断节点禁止使用）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        let validCount = proxies.filter(\.isWireGuardLeaf).count
-                        Text("合规 WireGuard：\(validCount) / 共 \(proxies.count)")
+                        let validCount = proxies.filter(\.isSelectableProxyLeaf).count
+                        Text("可选代理节点：\(validCount) / 共 \(proxies.count)")
                             .font(.caption)
                             .foregroundStyle(validCount > 0 ? .green : .red)
                     }
@@ -225,18 +226,18 @@ public struct WireGuardOutboundPickerSection: View {
         let status = ClashRuleValidator.validateOutboundSafety(outboundName: outboundName, proxies: proxiesMap)
         let color: Color = {
             switch status {
-            case .validWireGuardLeaf: return .green
+            case .validProxyLeaf: return .green
             case .notConfigured: return .orange
             case .missing: return proxiesMap.isEmpty ? .secondary : .red
-            case .strategyGroup, .nonWireGuard: return .red
+            case .strategyGroup, .builtInNonProxy: return .red
             }
         }()
         let icon: String = {
             switch status {
-            case .validWireGuardLeaf: return "checkmark.seal.fill"
+            case .validProxyLeaf: return "checkmark.seal.fill"
             case .notConfigured: return "exclamationmark.circle.fill"
             case .missing: return proxiesMap.isEmpty ? "questionmark.circle" : "xmark.octagon.fill"
-            case .strategyGroup, .nonWireGuard: return "xmark.octagon.fill"
+            case .strategyGroup, .builtInNonProxy: return "xmark.octagon.fill"
             }
         }()
 
@@ -244,7 +245,7 @@ public struct WireGuardOutboundPickerSection: View {
             Image(systemName: icon)
                 .foregroundStyle(color)
             if case .missing = status, proxiesMap.isEmpty {
-                Text("已填写「\(outboundName)」（离线待校验：连接 Clash 后将自动核验是否为 WireGuard 叶子节点）")
+                Text("已填写「\(outboundName)」（离线待校验：连接 Clash 后将自动核验是否为独立代理叶子节点）")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -256,15 +257,15 @@ public struct WireGuardOutboundPickerSection: View {
     }
 
     private func proxyRow(_ proxy: ClashProxyInfo) -> some View {
-        let isValid = proxy.isWireGuardLeaf
+        let isValid = proxy.isSelectableProxyLeaf
         let isSelected = proxy.name == outboundName.trimmingCharacters(in: .whitespacesAndNewlines)
         let reasonText: String = {
-            if proxy.isWireGuardLeaf {
-                return "WireGuard 叶子节点（合规可选）"
+            if proxy.isSelectableProxyLeaf {
+                return "独立代理叶子节点（\(proxy.type) · 合规可选）"
             } else if proxy.isStrategyGroup {
                 return "可回退策略组（\(proxy.type)）· 禁止选择"
             } else {
-                return "非 WireGuard 类型（\(proxy.type)）· 禁止选择"
+                return "内建直连/阻断节点（\(proxy.type)）· 禁止选择"
             }
         }()
 
@@ -274,9 +275,9 @@ public struct WireGuardOutboundPickerSection: View {
                 outboundName = proxy.name
                 onSelectValid(proxy.name)
             } else if proxy.isStrategyGroup {
-                rejectedWarning = "禁止选择策略组「\(proxy.name)」（\(proxy.type)）：策略组存在回退直连或漂移风险，必须选择具体的 WireGuard 叶子节点。"
+                rejectedWarning = "禁止选择策略组「\(proxy.name)」（\(proxy.type)）：策略组存在回退直连或漂移风险，必须选择具体的独立代理叶子节点。"
             } else {
-                rejectedWarning = "禁止选择非 WireGuard 出站「\(proxy.name)」（\(proxy.type)）：围栏专属线路仅允许 WireGuard 叶子节点。"
+                rejectedWarning = "禁止选择内建节点「\(proxy.name)」（\(proxy.type)）：围栏专属线路必须选择真实的独立代理节点。"
             }
         } label: {
             HStack(spacing: 8) {

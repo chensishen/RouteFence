@@ -15,19 +15,25 @@ struct SmokeTests {
         #expect(disconnect == .disconnectOnly)
     }
 
-    @Test("ClashRuleValidator rejects strategy groups and non-WireGuard outbounds (K5)")
+    @Test("ClashRuleValidator allows concrete proxy leaf nodes and rejects strategy groups or built-in non-proxy outbounds (K5 v1.4)")
     func outboundSafetyValidation() {
         let proxies: [String: ClashProxyInfo] = [
             "US-WG": ClashProxyInfo(name: "US-WG", type: "WireGuard"),
+            "US-Reality": ClashProxyInfo(name: "US-Reality", type: "Vless"),
+            "SS-Node": ClashProxyInfo(name: "SS-Node", type: "Shadowsocks"),
             "Auto": ClashProxyInfo(name: "Auto", type: "URLTest", all: ["US-WG"]),
             "Select": ClashProxyInfo(name: "Select", type: "Selector", all: ["US-WG", "DIRECT"]),
-            "SS-Node": ClashProxyInfo(name: "SS-Node", type: "Shadowsocks"),
-            "DIRECT": ClashProxyInfo(name: "DIRECT", type: "Direct")
+            "DIRECT": ClashProxyInfo(name: "DIRECT", type: "Direct"),
+            "REJECT": ClashProxyInfo(name: "REJECT", type: "Reject"),
+            "COMPATIBLE": ClashProxyInfo(name: "COMPATIBLE", type: "Compatible")
         ]
-        #expect(ClashRuleValidator.validateOutboundSafety(outboundName: "US-WG", proxies: proxies) == .validWireGuardLeaf)
+        #expect(ClashRuleValidator.validateOutboundSafety(outboundName: "US-WG", proxies: proxies) == .validProxyLeaf)
+        #expect(ClashRuleValidator.validateOutboundSafety(outboundName: "US-Reality", proxies: proxies) == .validProxyLeaf)
+        #expect(ClashRuleValidator.validateOutboundSafety(outboundName: "SS-Node", proxies: proxies) == .validProxyLeaf)
         #expect(!ClashRuleValidator.validateOutboundSafety(outboundName: "Auto", proxies: proxies).isValid)
         #expect(!ClashRuleValidator.validateOutboundSafety(outboundName: "Select", proxies: proxies).isValid)
-        #expect(!ClashRuleValidator.validateOutboundSafety(outboundName: "SS-Node", proxies: proxies).isValid)
         #expect(!ClashRuleValidator.validateOutboundSafety(outboundName: "DIRECT", proxies: proxies).isValid)
+        #expect(!ClashRuleValidator.validateOutboundSafety(outboundName: "REJECT", proxies: proxies).isValid)
+        #expect(!ClashRuleValidator.validateOutboundSafety(outboundName: "COMPATIBLE", proxies: proxies).isValid)
     }
 }

@@ -16,8 +16,14 @@ public struct ClashAPIClient: ClashAPIControlling, CustomStringConvertible, Cust
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
-        // 禁止本机控制口流量经由系统代理回环
-        config.connectionProxyDictionary = [:]
+        // 显式关闭 HTTP / HTTPS / SOCKS / PAC 系统代理，确保本机回环控制口永不被系统代理劫持
+        config.connectionProxyDictionary = [
+            "HTTPEnable": 0,
+            "HTTPSEnable": 0,
+            "SOCKSEnable": 0,
+            "ProxyAutoConfigEnable": 0,
+            "ProxyAutoDiscoveryEnable": 0
+        ]
         return URLSession(configuration: config)
     }()
 
@@ -105,6 +111,11 @@ public struct ClashAPIClient: ClashAPIControlling, CustomStringConvertible, Cust
     public func getProxies() async throws -> ClashProxiesResponse {
         let data = try await send(method: "GET", path: "/proxies")
         return try decodeJSON(ClashProxiesResponse.self, from: data)
+    }
+
+    public func getProxyProviders() async throws -> ClashProxyProvidersResponse {
+        let data = try await send(method: "GET", path: "/providers/proxies")
+        return try decodeJSON(ClashProxyProvidersResponse.self, from: data)
     }
 
     public func measureProxyDelay(name: String, testURL: String, timeoutMs: Int) async throws -> Int {

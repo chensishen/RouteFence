@@ -64,7 +64,7 @@ public struct OnboardingWizardView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("欢迎使用 RouteFence（线路围栏）")
                         .font(.system(size: 16, weight: .bold))
-                    Text("四步完成专属 WireGuard 围栏线路配置")
+                    Text("四步完成专属代理围栏线路配置")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -196,10 +196,10 @@ public struct OnboardingWizardView: View {
 
     private var step2SelectWireGuardOutbound: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("第二步：选择专属 WireGuard 叶子出站")
+            Text("第二步：选择专属代理叶子出站")
                 .font(.system(size: 15, weight: .semibold))
 
-            Text("围栏内应用将全部绑定到这一条不可回退的 WireGuard 叶子出站。策略组（Selector / Fallback / URLTest 等）与非 WireGuard 节点已标红禁止选择。")
+            Text("围栏内应用将全部绑定到这一条不可回退的独立代理叶子出站（支持 WireGuard / VLESS / VMess / Shadowsocks / Trojan / Hysteria2 等任意代理协议）。策略组（Selector / Fallback / URLTest 等）与 DIRECT / REJECT 等内建节点已标红禁止选择。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
@@ -221,7 +221,7 @@ public struct OnboardingWizardView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("预期出口 IP（可选，用于第 3 步探针核验）")
                     .font(.system(size: 12, weight: .medium))
-                TextField("填写您的 WireGuard 出口公网 IP，例如 198.51.100.42", text: $expectedIPInput)
+                TextField("填写您的专属代理出口公网 IP，例如 198.51.100.42", text: $expectedIPInput)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12, design: .monospaced))
             }

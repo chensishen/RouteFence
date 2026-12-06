@@ -1,8 +1,9 @@
 import Foundation
 
-/// 置顶规则顺序校验与出站节点合规校验（K5：仅允许非策略组的 WireGuard 叶子节点）
+/// 置顶规则顺序校验与出站节点合规校验（K5 / v1.4：允许任意非策略组、非内建伪出站的独立代理叶子节点）
 public enum ClashRuleValidator {
-    /// 校验目标出站是否为合规的 WireGuard 叶子节点
+    /// 校验目标出站是否为合规的独立代理叶子节点（支持 WireGuard / VLESS / VMess / SS / Trojan / Hysteria2 等任意代理协议；
+    /// 严格禁止策略组及 DIRECT / REJECT / PASS / COMPATIBLE 等内建伪出站）
     public static func validateOutboundSafety(
         outboundName: String,
         proxies: [String: ClashProxyInfo]
@@ -13,8 +14,8 @@ public enum ClashRuleValidator {
         }
 
         let upper = trimmed.uppercased()
-        if upper == "DIRECT" || upper == "REJECT" || upper == "PASS" || upper == "COMPATIBLE" {
-            return .nonWireGuard(name: trimmed, type: upper)
+        if ClashProxyInfo.builtInNonProxyNames.contains(upper) {
+            return .builtInNonProxy(name: trimmed, type: upper)
         }
 
         guard let info = proxies[trimmed] else {
@@ -25,11 +26,11 @@ public enum ClashRuleValidator {
             return .strategyGroup(name: trimmed, type: info.type)
         }
 
-        guard info.isWireGuardLeaf else {
-            return .nonWireGuard(name: trimmed, type: info.type)
+        guard info.isSelectableProxyLeaf else {
+            return .builtInNonProxy(name: trimmed, type: info.type)
         }
 
-        return .validWireGuardLeaf
+        return .validProxyLeaf
     }
 
     /// 校验置顶规则顺序：

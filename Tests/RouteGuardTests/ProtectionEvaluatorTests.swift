@@ -14,7 +14,7 @@ struct ProtectionEvaluatorTests {
         ipv6Enabled: Bool = false,
         dnsRespectRules: Bool = true,
         dnsIPv6Enabled: Bool = false,
-        outboundSafety: OutboundSafetyStatus = .validWireGuardLeaf,
+        outboundSafety: OutboundSafetyStatus = .validProxyLeaf,
         outboundDelayMs: Int? = 42,
         outboundDelayError: String? = nil
     ) -> HealthStatus {
@@ -126,9 +126,9 @@ struct ProtectionEvaluatorTests {
     func nonFatalWarningsYellowLight() {
         let settings = makeSettings()
 
-        // Pure WireGuard leaf delay timeout -> warning only, NOT lineDownBlocked
+        // Pure proxy leaf delay timeout -> warning only, NOT lineDownBlocked
         let delayTimeoutHealth = makeHealthyStatus(
-            outboundSafety: .validWireGuardLeaf,
+            outboundSafety: .validProxyLeaf,
             outboundDelayMs: nil,
             outboundDelayError: "request timeout"
         )
@@ -171,8 +171,8 @@ struct ProtectionEvaluatorTests {
         let unsafeCases: [OutboundSafetyStatus] = [
             .strategyGroup(name: "Auto", type: "URLTest"),
             .strategyGroup(name: "Proxy", type: "Selector"),
-            .nonWireGuard(name: "DIRECT", type: "DIRECT"),
-            .nonWireGuard(name: "SS-HK", type: "Shadowsocks"),
+            .builtInNonProxy(name: "DIRECT", type: "DIRECT"),
+            .builtInNonProxy(name: "REJECT", type: "REJECT"),
             .missing(name: "US-Oregon-WG")
         ]
 

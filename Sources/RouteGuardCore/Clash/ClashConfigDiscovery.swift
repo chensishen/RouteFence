@@ -38,12 +38,20 @@ public struct ClashConfigDiscovery: Sendable {
         return results
     }
 
-    /// 按偏好顺序自动发现单个客户端（未指定偏好时优先 Clash Verge Service Mode，其次首个可用客户端）
-    public func discover(preferredMode: AccessMode? = nil) -> ClashDiscoveryResult? {
+    /// 按偏好顺序自动发现单个客户端（优先运行中的客户端，其次 Clash Verge Service Mode，再其次首个可用客户端）
+    public func discover(preferredMode: AccessMode? = nil, runningClients: Set<AccessMode> = []) -> ClashDiscoveryResult? {
         let all = discoverAll()
         guard !all.isEmpty else { return nil }
         if let preferredMode, let matched = all.first(where: { $0.accessMode == preferredMode }) {
             return matched
+        }
+        if !runningClients.isEmpty {
+            if let runningVergeService = all.first(where: { runningClients.contains($0.accessMode) && $0.isServiceMode }) {
+                return runningVergeService
+            }
+            if let runningAny = all.first(where: { runningClients.contains($0.accessMode) }) {
+                return runningAny
+            }
         }
         if let serviceVerge = all.first(where: { $0.accessMode == .vergeController && $0.isServiceMode }) {
             return serviceVerge
@@ -150,6 +158,13 @@ public struct ClashConfigDiscovery: Sendable {
             )
         }
 
+        // 2. Sidecar Unix Socket（K6：识别 clash-verge.yaml / config.yaml 中的 external-controller-unix）
+        let rawUnix = Self.firstNonNil([
+            runtimeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller-unix", in: $0) },
+            vergeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller-unix", in: $0) },
+            fallbackYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller-unix", in: $0) }
+        ])
+
         let rawController = Self.firstNonNil([
             runtimeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller", in: $0) },
             vergeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller", in: $0) },
@@ -157,7 +172,25 @@ public struct ClashConfigDiscovery: Sendable {
         ])
 
         let apiURL: String
-        if let rawController, !rawController.isEmpty {
+        if let rawUnix, !rawUnix.isEmpty {
+            let normalizedUnix = Self.normalizeControllerAddress(rawUnix)
+            let socketFilePath = normalizedUnix.hasPrefix("unix://")
+                ? String(normalizedUnix.dropFirst("unix://".count))
+                : normalizedUnix
+            if fm.fileExists(atPath: socketFilePath), (try? ClashEndpoint.parse(normalizedUnix)) != nil {
+                apiURL = normalizedUnix
+            } else if let rawController, !rawController.isEmpty {
+                let normalized = Self.normalizeControllerAddress(rawController)
+                guard (try? ClashEndpoint.parse(normalized)) != nil else {
+                    return nil
+                }
+                apiURL = normalized
+            } else if (try? ClashEndpoint.parse(normalizedUnix)) != nil {
+                apiURL = normalizedUnix
+            } else {
+                apiURL = "http://127.0.0.1:9097"
+            }
+        } else if let rawController, !rawController.isEmpty {
             let normalized = Self.normalizeControllerAddress(rawController)
             guard (try? ClashEndpoint.parse(normalized)) != nil else {
                 return nil

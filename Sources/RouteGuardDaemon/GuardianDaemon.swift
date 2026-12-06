@@ -29,7 +29,6 @@ enum GuardianDaemonError: Error, LocalizedError {
 final class GuardianDaemon: @unchecked Sendable {
     private enum MihomoMode: Equatable {
         case stopped
-        case idle
         case active
     }
 
@@ -46,7 +45,6 @@ final class GuardianDaemon: @unchecked Sendable {
     private var expectingMihomoTermination = false
     private var lastWrittenRulesContent: String?
     private var lastWrittenActiveConfigContent: String?
-    private var lastWrittenIdleConfigContent: String?
     private var lastError: String?
     private var tunActive = false
     private var routesInstalled = false
@@ -62,7 +60,6 @@ final class GuardianDaemon: @unchecked Sendable {
     private var configJSONPath: String { "\(runtimeDirectory)/guard-config.json" }
     private var managedAppsRulesPath: String { "\(runtimeDirectory)/guard-managed-apps.yaml" }
     private var activeMihomoConfigPath: String { "\(runtimeDirectory)/guard-mihomo-active.yaml" }
-    private var idleMihomoConfigPath: String { "\(runtimeDirectory)/guard-mihomo-idle.yaml" }
 
     init(
         runtimeDirectory: String = RouteGuardPaths.guardianRuntimeDirectory,
@@ -99,14 +96,6 @@ final class GuardianDaemon: @unchecked Sendable {
             // 启动前先清理可能残留的孤儿守护路由或孤儿 mihomo 进程
             routeController.disengageAllRoutes()
             cleanupOrphanGuardianMihomoIfNeeded()
-
-            // 预生成 idle 配置（0600）
-            let idleYAML = GuardianConfigGenerator.generateIdleMihomoConfig(secret: controllerSecret)
-            try writeSecureFileIfChanged(
-                content: idleYAML,
-                to: idleMihomoConfigPath,
-                cached: &lastWrittenIdleConfigContent
-            )
 
             // 启动 PF_ROUTE 内核路由监听（毫秒级 fast-path）
             let monitor = KernelRouteMonitor { [weak self] event in
@@ -319,7 +308,7 @@ final class GuardianDaemon: @unchecked Sendable {
             guard !self.isShuttingDown else { return }
 
             if Date() < self.suppressRouteEventsUntil {
-                // 绝不因抑制窗口忽略真实的 Clash TUN 离线事件（RTM_DELADDR / RTM_IFINFO 等）：
+                // 绝不因抑制窗口忽略真实的 Clash TUN 离线事件（RTM_DELETE / RTM_DELADDR / RTM_IFINFO 等）：
                 // 若围栏启用且当前未处于阻断态，一旦实时 Clash TUN 消失必须立刻接管阻断。
                 let protectionActive = (self.currentConfig?.masterEnabled == true)
                     && !(self.currentConfig?.enabledApps.isEmpty ?? true)
@@ -395,6 +384,8 @@ final class GuardianDaemon: @unchecked Sendable {
         case .yieldedToVPN:
             transitionToYieldedLocked(
                 wasBlocking: previousState == .blocking,
+                rulesChanged: rulesChanged,
+                activeConfigChanged: activeConfigChanged,
                 shouldFlushDNS: decision.shouldFlushDNS
             )
 
@@ -436,7 +427,12 @@ final class GuardianDaemon: @unchecked Sendable {
         }
     }
 
-    private func transitionToYieldedLocked(wasBlocking: Bool, shouldFlushDNS: Bool) {
+    private func transitionToYieldedLocked(
+        wasBlocking: Bool,
+        rulesChanged: Bool,
+        activeConfigChanged: Bool,
+        shouldFlushDNS: Bool
+    ) {
         let needsRouteCleanup = wasBlocking
             || routesInstalled
             || routeController.hasInstalledIPv4Routes
@@ -452,8 +448,12 @@ final class GuardianDaemon: @unchecked Sendable {
         ipv6RoutesInstalled = false
         tunActive = false
 
-        // VPN 正常时守护 mihomo 保持 IDLE（tun.enable: false, dns.enable: false）零干预
-        ensureMihomoModeLocked(.idle)
+        // VPN 正常时守护 mihomo 保持 ACTIVE 热备（auto-route: false, dns.enable: false, 零内核路由指向 198.20.0.1），
+        // 确保 Clash 掉线或切换时守护 utun 已就绪、无需冷启即可毫秒级接管覆盖路由。
+        ensureHotStandbyMihomoLocked(
+            rulesChanged: rulesChanged,
+            activeConfigChanged: activeConfigChanged
+        )
         currentState = .yieldedToVPN
         lastError = nil
 
@@ -472,29 +472,31 @@ final class GuardianDaemon: @unchecked Sendable {
         let mihomoAlive = mihomoProcess?.isRunning == true
         var guardianUTUN: String?
 
-        if wasAlreadyBlocking && mihomoAlive && mihomoMode == .active {
-            // 已在阻断态且 mihomo 存活：避免整包重启造成无规则窗口
+        if mihomoAlive && mihomoMode == .active {
+            // 热备（.yieldedToVPN）或已在阻断态且 mihomo 存活：
+            // 优先直接复用已就绪的守护 utun (198.20.0.1)，仅在配置或规则变更时通过控制口热刷新，消除接管空窗。
+            var needsRestart = false
             if activeConfigChanged {
                 if !reloadMihomoConfigViaController(configPath: activeMihomoConfigPath) {
-                    // 回退重启
-                    startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
+                    needsRestart = true
                 }
             } else if rulesChanged {
                 if !refreshManagedAppsRuleProviderViaController() {
-                    startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
+                    needsRestart = true
                 }
             }
-            guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 3.5)
-        } else if mihomoAlive && mihomoMode == .idle {
-            // 极速快路径：嵌入式 mihomo 已在 IDLE 热备，优先通过 PUT /configs?force=true 热切至 ACTIVE，
-            // 最小化 Clash 切换或掉线时的守护接管窗口；若热切未能在 0.8s 内拉起守护 utun 则自动回退重启。
-            if reloadMihomoConfigViaController(configPath: activeMihomoConfigPath) {
-                mihomoMode = .active
-                guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 0.8)
-            }
-            if guardianUTUN == nil {
+
+            if needsRestart {
                 startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
                 guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 3.5)
+            } else if let readyUTUN = routeController.findGuardianTUNInterface() {
+                guardianUTUN = readyUTUN
+            } else {
+                guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 1.5)
+                if guardianUTUN == nil {
+                    startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
+                    guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 3.5)
+                }
             }
         } else {
             // 从 paused / stopped / 崩溃恢复进入 ACTIVE 阻断态
@@ -599,33 +601,28 @@ final class GuardianDaemon: @unchecked Sendable {
 
     // MARK: - Embedded mihomo Lifecycle & 401 Orphan Cleanup
 
-    private func ensureMihomoModeLocked(_ mode: MihomoMode) {
-        switch mode {
-        case .stopped:
+    /// 在 `.yieldedToVPN` 期间保持嵌入式 mihomo 以 ACTIVE 配置热备（无内核路由、零流量介入），
+    /// 并在规则或配置变动时即时热刷新，确保随时可零等待切入 `.blocking`。
+    private func ensureHotStandbyMihomoLocked(rulesChanged: Bool, activeConfigChanged: Bool) {
+        guard FileManager.default.isExecutableFile(atPath: mihomoBinaryPath) else {
             stopMihomoLocked()
-        case .idle:
-            if mihomoProcess?.isRunning == true && mihomoMode == .idle {
-                return
-            }
-            guard FileManager.default.isExecutableFile(atPath: mihomoBinaryPath) else {
-                stopMihomoLocked()
-                return
-            }
-            if mihomoProcess?.isRunning == true && mihomoMode == .active {
-                // 优先热切 ACTIVE -> IDLE 并验证守护 utun 彻底消失；若未在 0.6s 内卸载则回退重启
-                if reloadMihomoConfigViaController(configPath: idleMihomoConfigPath),
-                   waitForGuardianTUNDisappearLocked(timeoutSeconds: 0.6) {
-                    mihomoMode = .idle
-                    return
+            return
+        }
+
+        if mihomoProcess?.isRunning == true && mihomoMode == .active {
+            if activeConfigChanged {
+                if !reloadMihomoConfigViaController(configPath: activeMihomoConfigPath) {
+                    startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
+                }
+            } else if rulesChanged {
+                if !refreshManagedAppsRuleProviderViaController() {
+                    startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
                 }
             }
-            startMihomoLocked(mode: .idle, configPath: idleMihomoConfigPath)
-        case .active:
-            if mihomoProcess?.isRunning == true && mihomoMode == .active {
-                return
-            }
-            startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
+            return
         }
+
+        startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
     }
 
     private func startMihomoLocked(mode: MihomoMode, configPath: String) {
@@ -790,21 +787,10 @@ final class GuardianDaemon: @unchecked Sendable {
             if let utun = routeController.findGuardianTUNInterface() {
                 return utun
             }
-            usleep(25_000)
+            usleep(5_000)
         }
         guard mihomoProcess?.isRunning == true else { return nil }
         return routeController.findGuardianTUNInterface()
-    }
-
-    private func waitForGuardianTUNDisappearLocked(timeoutSeconds: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while Date() < deadline {
-            if routeController.findGuardianTUNInterface() == nil {
-                return true
-            }
-            usleep(25_000)
-        }
-        return routeController.findGuardianTUNInterface() == nil
     }
 
     private func refreshManagedAppsRuleProviderViaController() -> Bool {

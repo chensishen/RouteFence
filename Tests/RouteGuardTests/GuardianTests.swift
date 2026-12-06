@@ -1,0 +1,404 @@
+import Foundation
+import Testing
+@testable import RouteGuardCore
+
+@Suite("Guardian Decision Engine, Config Generator & Route Table Tests")
+struct GuardianTests {
+    // MARK: - Helpers
+
+    private func makeApp(
+        id: String = "chrome",
+        name: String = "Google Chrome",
+        bundlePath: String = "/Applications/Google Chrome.app",
+        extraPaths: [String] = [],
+        enabled: Bool = true
+    ) -> GuardianAppEntry {
+        GuardianAppEntry(
+            id: id,
+            name: name,
+            bundlePath: bundlePath,
+            extraPaths: extraPaths,
+            enabled: enabled
+        )
+    }
+
+    // MARK: - 1. GuardianDecisionEngine State Transitions
+
+    @Test("DecisionEngine returns paused when masterEnabled is false")
+    func decisionPausedWhenMasterDisabled() {
+        let config = GuardianConfig(
+            masterEnabled: false,
+            apps: [makeApp()],
+            vpnHealthy: false,
+            expectedRuleProvidersHealthy: false
+        )
+        #expect(GuardianDecisionEngine.decideState(config: config, liveTUNActive: false) == .paused)
+        #expect(GuardianDecisionEngine.decideState(config: config, liveTUNActive: true) == .paused)
+    }
+
+    @Test("DecisionEngine returns paused when enabledApps is empty")
+    func decisionPausedWhenNoEnabledApps() {
+        let emptyConfig = GuardianConfig(
+            masterEnabled: true,
+            apps: [],
+            vpnHealthy: false,
+            expectedRuleProvidersHealthy: false
+        )
+        let disabledOnlyConfig = GuardianConfig(
+            masterEnabled: true,
+            apps: [makeApp(enabled: false)],
+            vpnHealthy: false,
+            expectedRuleProvidersHealthy: false
+        )
+        #expect(GuardianDecisionEngine.decideState(config: emptyConfig) == .paused)
+        #expect(GuardianDecisionEngine.decideState(config: disabledOnlyConfig) == .paused)
+    }
+
+    @Test("DecisionEngine yields to VPN only when master, apps, VPN, live TUN and rules are all healthy")
+    func decisionYieldedToVPNWhenHealthy() {
+        let config = GuardianConfig(
+            masterEnabled: true,
+            apps: [makeApp()],
+            vpnHealthy: true,
+            expectedRuleProvidersHealthy: true
+        )
+        #expect(GuardianDecisionEngine.decideState(config: config, liveTUNActive: nil) == .yieldedToVPN)
+        #expect(GuardianDecisionEngine.decideState(config: config, liveTUNActive: true) == .yieldedToVPN)
+    }
+
+    @Test("DecisionEngine enters blocking when VPN offline, rules invalid, or live TUN drops")
+    func decisionBlockingWhenUnhealthy() {
+        let vpnDown = GuardianConfig(
+            masterEnabled: true,
+            apps: [makeApp()],
+            vpnHealthy: false,
+            expectedRuleProvidersHealthy: true
+        )
+        let rulesInvalid = GuardianConfig(
+            masterEnabled: true,
+            apps: [makeApp()],
+            vpnHealthy: true,
+            expectedRuleProvidersHealthy: false
+        )
+        let configHealthy = GuardianConfig(
+            masterEnabled: true,
+            apps: [makeApp()],
+            vpnHealthy: true,
+            expectedRuleProvidersHealthy: true
+        )
+
+        #expect(GuardianDecisionEngine.decideState(config: vpnDown) == .blocking)
+        #expect(GuardianDecisionEngine.decideState(config: rulesInvalid) == .blocking)
+        // Fast-path PF_ROUTE: even before app syncs vpnHealthy=false, missing live TUN triggers blocking immediately
+        #expect(GuardianDecisionEngine.decideState(config: configHealthy, liveTUNActive: false) == .blocking)
+    }
+
+    // MARK: - 2. GuardianDecisionEngine DNS Flush Triggers
+
+    @Test("shouldFlushDNS triggers on entering or leaving blocking state")
+    func dnsFlushOnBlockingTransitions() {
+        let cfg = GuardianConfig(masterEnabled: true, apps: [makeApp()], vpnHealthy: true, expectedRuleProvidersHealthy: true)
+
+        #expect(GuardianDecisionEngine.shouldFlushDNS(
+            previousState: .yieldedToVPN, nextState: .blocking, previousConfig: cfg, nextConfig: cfg
+        ) == true)
+        #expect(GuardianDecisionEngine.shouldFlushDNS(
+            previousState: .paused, nextState: .blocking, previousConfig: cfg, nextConfig: cfg
+        ) == true)
+        #expect(GuardianDecisionEngine.shouldFlushDNS(
+            previousState: .blocking, nextState: .yieldedToVPN, previousConfig: cfg, nextConfig: cfg
+        ) == true)
+        #expect(GuardianDecisionEngine.shouldFlushDNS(
+            previousState: .blocking, nextState: .paused, previousConfig: cfg, nextConfig: cfg
+        ) == true)
+    }
+
+    @Test("shouldFlushDNS triggers when masterEnabled turns off")
+    func dnsFlushOnMasterDisable() {
+        let prev = GuardianConfig(masterEnabled: true, apps: [makeApp()], vpnHealthy: true, expectedRuleProvidersHealthy: true)
+        let next = GuardianConfig(masterEnabled: false, apps: [makeApp()], vpnHealthy: true, expectedRuleProvidersHealthy: true)
+
+        let decision = GuardianDecisionEngine.evaluate(
+            previousState: .yieldedToVPN,
+            previousConfig: prev,
+            nextConfig: next,
+            liveTUNActive: true
+        )
+        #expect(decision.targetState == .paused)
+        #expect(decision.shouldFlushDNS == true)
+    }
+
+    @Test("shouldFlushDNS triggers when a previously enabled app is disabled or removed (R3)")
+    func dnsFlushOnSingleAppDisabledOrRemoved() {
+        let appA = makeApp(id: "a", name: "Chrome", bundlePath: "/Applications/Google Chrome.app", enabled: true)
+        let appB = makeApp(id: "b", name: "Telegram", bundlePath: "/Applications/Telegram.app", enabled: true)
+        let appBDisabled = makeApp(id: "b", name: "Telegram", bundlePath: "/Applications/Telegram.app", enabled: false)
+
+        let prev = GuardianConfig(masterEnabled: true, apps: [appA, appB], vpnHealthy: true, expectedRuleProvidersHealthy: true)
+        let disabledNext = GuardianConfig(masterEnabled: true, apps: [appA, appBDisabled], vpnHealthy: true, expectedRuleProvidersHealthy: true)
+        let removedNext = GuardianConfig(masterEnabled: true, apps: [appA], vpnHealthy: true, expectedRuleProvidersHealthy: true)
+
+        #expect(GuardianDecisionEngine.shouldFlushDNS(
+            previousState: .yieldedToVPN, nextState: .yieldedToVPN, previousConfig: prev, nextConfig: disabledNext
+        ) == true)
+        #expect(GuardianDecisionEngine.shouldFlushDNS(
+            previousState: .blocking, nextState: .blocking, previousConfig: prev, nextConfig: disabledNext
+        ) == true)
+        #expect(GuardianDecisionEngine.shouldFlushDNS(
+            previousState: .yieldedToVPN, nextState: .yieldedToVPN, previousConfig: prev, nextConfig: removedNext
+        ) == true)
+    }
+
+    @Test("shouldFlushDNS triggers on flushDNSNonce increment and stays false on steady state")
+    func dnsFlushOnNonceIncrementAndSteadyState() {
+        let prev = GuardianConfig(
+            masterEnabled: true,
+            apps: [makeApp()],
+            vpnHealthy: true,
+            expectedRuleProvidersHealthy: true,
+            flushDNSNonce: 2
+        )
+        let same = prev
+        var bumped = prev
+        bumped.flushDNSNonce = 3
+
+        #expect(GuardianDecisionEngine.shouldFlushDNS(
+            previousState: .yieldedToVPN, nextState: .yieldedToVPN, previousConfig: prev, nextConfig: same
+        ) == false)
+        #expect(GuardianDecisionEngine.shouldFlushDNS(
+            previousState: .yieldedToVPN, nextState: .yieldedToVPN, previousConfig: prev, nextConfig: bumped
+        ) == true)
+    }
+
+    // MARK: - 3. GuardianConfig Sanitization
+
+    @Test("GuardianConfig.sanitized rejects newlines, NUL bytes, relative paths, and system/Clash protected paths")
+    func configSanitization() {
+        let raw = GuardianConfig(
+            masterEnabled: true,
+            allowLAN: true,
+            apps: [
+                makeApp(
+                    id: "valid\n",
+                    name: "Valid App\r\n",
+                    bundlePath: "/Applications/Telegram.app",
+                    extraPaths: [
+                        "/usr/local/bin/tg-helper",
+                        "/usr/bin/curl",
+                        "relative/helper",
+                        "/opt/tg\0evil",
+                        "/opt/tg\ninjected",
+                        "/opt/homebrew/bin/custom-cli"
+                    ],
+                    enabled: true
+                ),
+                makeApp(id: "newline", name: "Bad", bundlePath: "/Applications/Bad\n.app"),
+                makeApp(id: "nul", name: "Nul", bundlePath: "/Applications/Nul\0.app"),
+                makeApp(id: "rel", name: "Rel", bundlePath: "Applications/Rel.app"),
+                makeApp(id: "sys", name: "Sys", bundlePath: "/System/Applications/Safari.app"),
+                makeApp(id: "usr", name: "Usr", bundlePath: "/usr/bin/ssh"),
+                makeApp(id: "flclash", name: "FlClash", bundlePath: "/Applications/FlClash.app"),
+                makeApp(id: "verge", name: "Clash Verge", bundlePath: "/Applications/Clash Verge.app"),
+                makeApp(id: "self", name: "RouteGuard", bundlePath: "/Applications/RouteGuard.app"),
+                makeApp(id: "selfFence", name: "RouteFence", bundlePath: "/Applications/RouteFence.app")
+            ],
+            vpnHealthy: false,
+            clashAPIURL: "http://192.168.1.50:9090",
+            expectedRuleProvidersHealthy: false,
+            flushDNSNonce: -5
+        )
+
+        let clean = raw.sanitized()
+        #expect(clean.apps.count == 1)
+        #expect(clean.apps[0].id == "valid")
+        #expect(clean.apps[0].name == "Valid App")
+        #expect(clean.apps[0].bundlePath == "/Applications/Telegram.app")
+        // Note: /usr/local/bin/tg-helper starts with /usr/ so it is protected and filtered out; /opt/homebrew/bin/custom-cli survives
+        #expect(clean.apps[0].extraPaths == ["/opt/homebrew/bin/custom-cli"])
+        // Non-loopback clashAPIURL rejected
+        #expect(clean.clashAPIURL.isEmpty)
+        #expect(clean.flushDNSNonce == 0)
+    }
+
+    // MARK: - 4. GuardianConfigGenerator
+
+    @Test("generateRandomSecret produces 32-char hex tokens")
+    func randomSecretFormat() {
+        let s1 = GuardianConfigGenerator.generateRandomSecret()
+        let s2 = GuardianConfigGenerator.generateRandomSecret()
+        #expect(s1.count == 32)
+        #expect(s2.count == 32)
+        #expect(s1 != s2)
+        let hexChars = CharacterSet(charactersIn: "0123456789abcdef")
+        #expect(s1.unicodeScalars.allSatisfy { hexChars.contains($0) })
+    }
+
+    @Test("generateManagedAppsRulesYAML emits dual PROCESS-PATH-REGEX and PROCESS-NAME-REGEX rules")
+    func managedAppsRulesDualEmission() {
+        let config = GuardianConfig(
+            masterEnabled: true,
+            apps: [
+                makeApp(
+                    id: "chrome",
+                    name: "Google Chrome",
+                    bundlePath: "/Applications/Google Chrome.app",
+                    extraPaths: ["/opt/tools/chrome+helper (1)"],
+                    enabled: true
+                ),
+                makeApp(
+                    id: "disabled",
+                    name: "DisabledApp",
+                    bundlePath: "/Applications/Disabled.app",
+                    enabled: false
+                )
+            ]
+        )
+
+        let yaml = GuardianConfigGenerator.generateManagedAppsRulesYAML(config: config)
+        #expect(yaml.contains("payload:"))
+        #expect(yaml.contains("PROCESS-PATH-REGEX,^/Applications/Google Chrome\\.app(/|$)"))
+        #expect(yaml.contains("PROCESS-PATH-REGEX,^/opt/tools/chrome\\+helper \\(1\\)(/|$)"))
+        #expect(yaml.contains("PROCESS-NAME-REGEX,^Google Chrome( |$)"))
+        #expect(!yaml.contains("Disabled"))
+    }
+
+    @Test("generateActiveMihomoConfig matches Section 6.5 settings and strict rule order")
+    func activeMihomoConfigStructureAndOrder() {
+        let secret = "0123456789abcdef0123456789abcdef"
+        let rulesPath = "/var/run/routeguard-guardian/guard-managed-apps.yaml"
+
+        let configNoLAN = GuardianConfig(masterEnabled: true, allowLAN: false, apps: [makeApp()])
+        let yamlNoLAN = GuardianConfigGenerator.generateActiveMihomoConfig(
+            config: configNoLAN,
+            rulesFilePath: rulesPath,
+            secret: secret
+        )
+
+        #expect(yamlNoLAN.contains("external-controller: 127.0.0.1:19099"))
+        #expect(yamlNoLAN.contains("secret: '\(secret)'"))
+        #expect(yamlNoLAN.contains("mode: rule"))
+        #expect(yamlNoLAN.contains("find-process-mode: always"))
+        #expect(yamlNoLAN.contains("ipv6: true"))
+        #expect(yamlNoLAN.contains("enable: false"))
+        #expect(yamlNoLAN.contains("fake-ip-range: \"198.20.0.1/16\""))
+        #expect(yamlNoLAN.contains("stack: gvisor"))
+        #expect(yamlNoLAN.contains("auto-route: false"))
+        #expect(yamlNoLAN.contains("dns-mode: disabled"))
+        #expect(yamlNoLAN.contains("dns-hijack: []"))
+        #expect(yamlNoLAN.contains("inet4-address: [\"198.20.0.1/30\"]"))
+        #expect(yamlNoLAN.contains("inet6-address: [\"fdfe:dcba:9877::1/126\"]"))
+        #expect(yamlNoLAN.contains("path: '\(rulesPath)'"))
+        #expect(!yamlNoLAN.contains("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"))
+        #expect(!yamlNoLAN.contains("IP-CIDR6,fc00::/7,DIRECT,no-resolve"))
+
+        // With allowLAN = true, verify strict rule ordering:
+        // 1. Clash allow -> 2. LAN bypass -> 3. RULE-SET,managed-apps,REJECT -> 4. 198.18.0.0/15 REJECT -> 5. MATCH,DIRECT
+        let configWithLAN = GuardianConfig(masterEnabled: true, allowLAN: true, apps: [makeApp()])
+        let yamlWithLAN = GuardianConfigGenerator.generateActiveMihomoConfig(
+            config: configWithLAN,
+            rulesFilePath: rulesPath,
+            secret: secret
+        )
+
+        let lines = yamlWithLAN.components(separatedBy: "\n")
+        let rulesStart = lines.firstIndex(of: "rules:")
+        #expect(rulesStart != nil)
+        let ruleLines = Array(lines[(rulesStart! + 1)...]).filter { $0.trimmingCharacters(in: .whitespaces).hasPrefix("- ") }
+
+        let idxFlClashPath = ruleLines.firstIndex { $0.contains("PROCESS-PATH-REGEX") && $0.contains("FlClash") && $0.contains(",DIRECT") }
+        let idxVergeName = ruleLines.firstIndex { $0.contains("PROCESS-NAME,verge-mihomo,DIRECT") }
+        let idxLANv4 = ruleLines.firstIndex { $0.contains("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve") }
+        let idxLANv6 = ruleLines.firstIndex { $0.contains("IP-CIDR6,fe80::/10,DIRECT,no-resolve") }
+        let idxManagedReject = ruleLines.firstIndex { $0.contains("RULE-SET,managed-apps,REJECT") }
+        let idxFakeIPReject = ruleLines.firstIndex { $0.contains("IP-CIDR,198.18.0.0/15,REJECT,no-resolve") }
+        let idxMatchDirect = ruleLines.firstIndex { $0.contains("MATCH,DIRECT") }
+
+        #expect(idxFlClashPath != nil)
+        #expect(idxVergeName != nil)
+        #expect(idxLANv4 != nil)
+        #expect(idxLANv6 != nil)
+        #expect(idxManagedReject != nil)
+        #expect(idxFakeIPReject != nil)
+        #expect(idxMatchDirect != nil)
+
+        #expect(idxFlClashPath! < idxLANv4!)
+        #expect(idxVergeName! < idxLANv4!)
+        #expect(idxLANv4! < idxLANv6!)
+        #expect(idxLANv6! < idxManagedReject!)
+        #expect(idxManagedReject! < idxFakeIPReject!)
+        #expect(idxFakeIPReject! < idxMatchDirect!)
+        #expect(idxMatchDirect! == ruleLines.count - 1)
+    }
+
+    @Test("generateIdleMihomoConfig disables TUN and DNS with zero interference")
+    func idleMihomoConfig() {
+        let secret = "abcdef0123456789abcdef0123456789"
+        let yaml = GuardianConfigGenerator.generateIdleMihomoConfig(secret: secret)
+        #expect(yaml.contains("external-controller: 127.0.0.1:19099"))
+        #expect(yaml.contains("secret: '\(secret)'"))
+        // Both dns and tun sections disable their subsystems
+        let tunRange = yaml.range(of: "tun:")
+        let dnsRange = yaml.range(of: "dns:")
+        #expect(tunRange != nil)
+        #expect(dnsRange != nil)
+        #expect(!yaml.contains("enable: true"))
+        #expect(yaml.contains("MATCH,DIRECT"))
+    }
+
+    // MARK: - 5. GuardianRouteTable Invariants
+
+    @Test("GuardianRouteTable never includes forbidden CIDRs and strictly beats Clash auto-route prefixes")
+    func routeTableInvariants() {
+        let forbidden: Set<String> = [
+            "0.0.0.0/0",
+            "0.0.0.0/1",
+            "0.0.0.0/8",
+            "127.0.0.0/8",
+            "224.0.0.0/4"
+        ]
+
+        // Clash/Mihomo auto-route default IPv4 CIDRs and their prefix lengths
+        let clashAutoRoutes: [(start: UInt32, end: UInt32, prefix: Int)] = [
+            (ipv4ToUInt32("1.0.0.0"), ipv4ToUInt32("1.255.255.255"), 8),
+            (ipv4ToUInt32("2.0.0.0"), ipv4ToUInt32("3.255.255.255"), 7),
+            (ipv4ToUInt32("4.0.0.0"), ipv4ToUInt32("7.255.255.255"), 6),
+            (ipv4ToUInt32("8.0.0.0"), ipv4ToUInt32("15.255.255.255"), 5),
+            (ipv4ToUInt32("16.0.0.0"), ipv4ToUInt32("31.255.255.255"), 4),
+            (ipv4ToUInt32("32.0.0.0"), ipv4ToUInt32("63.255.255.255"), 3),
+            (ipv4ToUInt32("64.0.0.0"), ipv4ToUInt32("127.255.255.255"), 2),
+            (ipv4ToUInt32("128.0.0.0"), ipv4ToUInt32("255.255.255.255"), 1)
+        ]
+
+        #expect(!GuardianRouteTable.ipv4OverrideCIDRs.isEmpty)
+
+        for cidr in GuardianRouteTable.ipv4OverrideCIDRs {
+            #expect(!forbidden.contains(cidr))
+            let parts = cidr.split(separator: "/")
+            #expect(parts.count == 2)
+            let ipVal = ipv4ToUInt32(String(parts[0]))
+            let prefix = Int(parts[1])!
+
+            // Must NOT overlap 0.0.0.0/8 (DHCP) or 224.0.0.0/4 (multicast)
+            let firstOctet = (ipVal >> 24) & 0xFF
+            #expect(firstOctet != 0)
+            #expect(firstOctet < 224)
+
+            // Must have prefix strictly deeper (> clash.prefix) than the enclosing Clash auto-route block
+            let enclosing = clashAutoRoutes.first { ipVal >= $0.start && ipVal <= $0.end }
+            #expect(enclosing != nil)
+            #expect(prefix > enclosing!.prefix)
+        }
+
+        // IPv6 CIDRs must be strictly /2 (strictly +1 bit deeper than Clash ::/1 and 8000::/1)
+        #expect(GuardianRouteTable.ipv6OverrideCIDRs == ["::/2", "4000::/2", "8000::/2", "c000::/2"])
+        for v6 in GuardianRouteTable.ipv6OverrideCIDRs {
+            #expect(v6.hasSuffix("/2"))
+        }
+    }
+
+    private func ipv4ToUInt32(_ ip: String) -> UInt32 {
+        let octets = ip.split(separator: ".").compactMap { UInt32($0) }
+        precondition(octets.count == 4, "Invalid IPv4: \(ip)")
+        return (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
+    }
+}

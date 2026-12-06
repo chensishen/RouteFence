@@ -1,0 +1,386 @@
+import Foundation
+
+/// 自动探测本机 FlClash 与 Clash Verge Rev 的控制接口地址与密钥
+/// - FlClash: `~/Library/Application Support/com.follow.clash/config.yaml`
+/// - Clash Verge Rev: 优先 Service Mode Unix Socket，其次 Sidecar loopback HTTP (`clash-verge.yaml` / `verge.yaml`)
+public struct ClashConfigDiscovery: Sendable {
+    public let flClashDirectory: URL
+    public let clashVergeDirectory: URL
+    public let clashVergeServiceSocketPath: String
+
+    public init(
+        flClashDir: URL = RouteGuardPaths.flClashConfigDirectory,
+        vergeDir: URL = RouteGuardPaths.clashVergeConfigDirectory,
+        serviceSocketPath: String = RouteGuardPaths.clashVergeServiceSocketPath()
+    ) {
+        self.flClashDirectory = flClashDir
+        self.clashVergeDirectory = vergeDir
+        self.clashVergeServiceSocketPath = serviceSocketPath
+    }
+
+    /// 发现所有本机已配置的 Clash 客户端
+    public func discoverAll() -> [ClashDiscoveryResult] {
+        var results: [ClashDiscoveryResult] = []
+        let fl = discoverFlClash()
+        let verge = discoverClashVerge()
+        var detected: [AccessMode] = []
+        if fl != nil { detected.append(.flClashController) }
+        if verge != nil { detected.append(.vergeController) }
+
+        if var flResult = fl {
+            flResult.detectedClients = detected
+            results.append(flResult)
+        }
+        if var vergeResult = verge {
+            vergeResult.detectedClients = detected
+            results.append(vergeResult)
+        }
+        return results
+    }
+
+    /// 按偏好顺序自动发现单个客户端（未指定偏好时优先 Clash Verge Service Mode，其次首个可用客户端）
+    public func discover(preferredMode: AccessMode? = nil) -> ClashDiscoveryResult? {
+        let all = discoverAll()
+        guard !all.isEmpty else { return nil }
+        if let preferredMode, let matched = all.first(where: { $0.accessMode == preferredMode }) {
+            return matched
+        }
+        if let serviceVerge = all.first(where: { $0.accessMode == .vergeController && $0.isServiceMode }) {
+            return serviceVerge
+        }
+        return all.first
+    }
+
+    /// 探测 FlClash 配置
+    public func discoverFlClash() -> ClashDiscoveryResult? {
+        let fm = FileManager.default
+        let configURL = flClashDirectory.appendingPathComponent("config.yaml")
+        guard fm.fileExists(atPath: configURL.path),
+              let content = try? String(contentsOf: configURL, encoding: .utf8) else {
+            return nil
+        }
+
+        let rawController = Self.parseTopLevelYAMLValue(forKey: "external-controller", in: content)
+        let rawUnix = Self.parseTopLevelYAMLValue(forKey: "external-controller-unix", in: content)
+        let secret = Self.parseTopLevelYAMLValue(forKey: "secret", in: content) ?? ""
+
+        let apiURL: String
+        if let unixPath = rawUnix, !unixPath.isEmpty, fm.fileExists(atPath: unixPath) {
+            apiURL = unixPath.hasPrefix("unix://") ? unixPath : "unix://\(unixPath)"
+        } else if let rawController, !rawController.isEmpty {
+            let normalized = Self.normalizeControllerAddress(rawController)
+            guard (try? ClashEndpoint.parse(normalized)) != nil else {
+                return nil
+            }
+            apiURL = normalized
+        } else {
+            apiURL = "http://127.0.0.1:9090"
+        }
+
+        let activeProfile = findFlClashActiveProfile()
+
+        return ClashDiscoveryResult(
+            accessMode: .flClashController,
+            apiURL: apiURL,
+            secret: secret,
+            configPath: configURL.path,
+            activeProfilePath: activeProfile,
+            isServiceMode: false,
+            detectedClients: [.flClashController]
+        )
+    }
+
+    /// 探测 Clash Verge Rev 配置：优先 Service Mode Unix Socket，其次 Sidecar loopback HTTP
+    public func discoverClashVerge() -> ClashDiscoveryResult? {
+        let fm = FileManager.default
+        let runtimeConfigURL = clashVergeDirectory.appendingPathComponent("clash-verge.yaml")
+        let vergeConfigURL = clashVergeDirectory.appendingPathComponent("verge.yaml")
+        let fallbackConfigURL = clashVergeDirectory.appendingPathComponent("config.yaml")
+
+        let runtimeYAML = try? String(contentsOf: runtimeConfigURL, encoding: .utf8)
+        let vergeYAML = try? String(contentsOf: vergeConfigURL, encoding: .utf8)
+        let fallbackYAML = try? String(contentsOf: fallbackConfigURL, encoding: .utf8)
+
+        let serviceSocketExists = !clashVergeServiceSocketPath.isEmpty
+            && fm.fileExists(atPath: clashVergeServiceSocketPath)
+        let dirExists = fm.fileExists(atPath: clashVergeDirectory.path)
+
+        guard serviceSocketExists || runtimeYAML != nil || vergeYAML != nil || fallbackYAML != nil || dirExists else {
+            return nil
+        }
+
+        // 若目录既不存在核心配置，也没有 Service Socket，则视为未安装
+        guard serviceSocketExists || runtimeYAML != nil || vergeYAML != nil || fallbackYAML != nil else {
+            return nil
+        }
+
+        let secret = Self.firstNonNil([
+            runtimeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "secret", in: $0) },
+            vergeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "secret", in: $0) },
+            vergeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "clash_secret", in: $0) },
+            fallbackYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "secret", in: $0) }
+        ]) ?? ""
+
+        let configPath: String
+        if fm.fileExists(atPath: runtimeConfigURL.path) {
+            configPath = runtimeConfigURL.path
+        } else if fm.fileExists(atPath: vergeConfigURL.path) {
+            configPath = vergeConfigURL.path
+        } else {
+            configPath = runtimeConfigURL.path
+        }
+
+        let activeProfile = findClashVergeActiveProfile()
+
+        if serviceSocketExists {
+            let socketEndpoint = clashVergeServiceSocketPath.hasPrefix("unix://")
+                ? clashVergeServiceSocketPath
+                : "unix://\(clashVergeServiceSocketPath)"
+            guard (try? ClashEndpoint.parse(socketEndpoint)) != nil else {
+                return nil
+            }
+            return ClashDiscoveryResult(
+                accessMode: .vergeController,
+                apiURL: socketEndpoint,
+                secret: secret,
+                configPath: configPath,
+                activeProfilePath: activeProfile,
+                isServiceMode: true,
+                detectedClients: [.vergeController]
+            )
+        }
+
+        let rawController = Self.firstNonNil([
+            runtimeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller", in: $0) },
+            vergeYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller", in: $0) },
+            fallbackYAML.flatMap { Self.parseTopLevelYAMLValue(forKey: "external-controller", in: $0) }
+        ])
+
+        let apiURL: String
+        if let rawController, !rawController.isEmpty {
+            let normalized = Self.normalizeControllerAddress(rawController)
+            guard (try? ClashEndpoint.parse(normalized)) != nil else {
+                return nil
+            }
+            apiURL = normalized
+        } else {
+            apiURL = "http://127.0.0.1:9097"
+        }
+
+        return ClashDiscoveryResult(
+            accessMode: .vergeController,
+            apiURL: apiURL,
+            secret: secret,
+            configPath: configPath,
+            activeProfilePath: activeProfile,
+            isServiceMode: false,
+            detectedClients: [.vergeController]
+        )
+    }
+
+    /// 实时从客户端配置读取 API Secret（不落盘至 SQLite）
+    public func readSecret(for accessMode: AccessMode) -> String {
+        switch accessMode {
+        case .flClashController:
+            return discoverFlClash()?.secret ?? ""
+        case .vergeController:
+            return discoverClashVerge()?.secret ?? ""
+        case .standaloneCore:
+            return ""
+        }
+    }
+
+    // MARK: - YAML Parsing & Controller Normalization
+
+    /// 从 YAML 顶层（0 缩进）提取指定标量键的值，处理单引号、双引号、无引号与行尾注释
+    public static func parseTopLevelYAMLValue(forKey key: String, in yaml: String) -> String? {
+        let lines = yaml.components(separatedBy: .newlines)
+        for rawLine in lines {
+            let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+            guard !line.isEmpty else { continue }
+            // 仅匹配 0 缩进顶层键
+            if let first = line.first, first == " " || first == "\t" || first == "#" || first == "-" {
+                continue
+            }
+            guard let colonIndex = line.firstIndex(of: ":") else { continue }
+            let rawKey = line[..<colonIndex].trimmingCharacters(in: .whitespaces)
+            let unquotedKey = stripMatchingQuotes(rawKey)
+            guard unquotedKey == key else { continue }
+
+            let afterColon = String(line[line.index(after: colonIndex)...])
+            return parseYAMLScalarValue(afterColon)
+        }
+        return nil
+    }
+
+    /// 解析单行 YAML 标量值（剥离引号外注释并处理单双引号转义）
+    public static func parseYAMLScalarValue(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return "" }
+
+        if trimmed.hasPrefix("'") {
+            var result = ""
+            var index = trimmed.index(after: trimmed.startIndex)
+            while index < trimmed.endIndex {
+                let ch = trimmed[index]
+                if ch == "'" {
+                    let next = trimmed.index(after: index)
+                    if next < trimmed.endIndex && trimmed[next] == "'" {
+                        result.append("'")
+                        index = trimmed.index(after: next)
+                        continue
+                    }
+                    break
+                }
+                result.append(ch)
+                index = trimmed.index(after: index)
+            }
+            return result
+        }
+
+        if trimmed.hasPrefix("\"") {
+            var result = ""
+            var index = trimmed.index(after: trimmed.startIndex)
+            var escaping = false
+            while index < trimmed.endIndex {
+                let ch = trimmed[index]
+                if escaping {
+                    switch ch {
+                    case "n": result.append("\n")
+                    case "r": result.append("\r")
+                    case "t": result.append("\t")
+                    case "\"": result.append("\"")
+                    case "\\": result.append("\\")
+                    default: result.append(ch)
+                    }
+                    escaping = false
+                } else if ch == "\\" {
+                    escaping = true
+                } else if ch == "\"" {
+                    break
+                } else {
+                    result.append(ch)
+                }
+                index = trimmed.index(after: index)
+            }
+            return result
+        }
+
+        // 无引号值：剥离行尾注释（前导空白 + # 或整行 #）
+        var value = trimmed
+        if value.hasPrefix("#") {
+            return ""
+        }
+        if let commentRange = value.range(of: " #") ?? value.range(of: "\t#") {
+            value = String(value[..<commentRange.lowerBound])
+        }
+        value = value.trimmingCharacters(in: .whitespaces)
+        if value == "null" || value == "~" {
+            return ""
+        }
+        return value
+    }
+
+    /// 规范化 `external-controller` 地址：将 `:9090` 简写展开为 `http://127.0.0.1:9090`
+    public static func normalizeControllerAddress(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        if trimmed.hasPrefix("unix://") || trimmed.hasPrefix("/") {
+            return trimmed.hasPrefix("unix://") ? trimmed : "unix://\(trimmed)"
+        }
+        if trimmed.hasPrefix(":") {
+            let port = String(trimmed.dropFirst())
+            return "http://127.0.0.1:\(port)"
+        }
+        if trimmed.contains("://") {
+            return trimmed
+        }
+        return "http://\(trimmed)"
+    }
+
+    // MARK: - Validation Convenience Delegation (ClashRuleValidator)
+
+    public static func validateEndpoint(_ raw: String) throws -> ClashEndpoint {
+        try ClashEndpoint.parse(raw)
+    }
+
+    public static func validateRuleOrder(
+        rules: [ClashRule],
+        blockProviderName: String = "managed-apps-block",
+        managedProviderName: String = "managed-apps",
+        wgOutboundName: String,
+        allowLAN: Bool
+    ) -> RuleOrderValidation {
+        ClashRuleValidator.validateRuleOrder(
+            rules: rules,
+            blockProviderName: blockProviderName,
+            managedProviderName: managedProviderName,
+            wgOutboundName: wgOutboundName,
+            allowLAN: allowLAN
+        )
+    }
+
+    public static func validateOutboundSafety(
+        outboundName: String,
+        proxies: [String: ClashProxyInfo]
+    ) -> OutboundSafetyStatus {
+        ClashRuleValidator.validateOutboundSafety(
+            outboundName: outboundName,
+            proxies: proxies
+        )
+    }
+
+    // MARK: - Active Profile Detection Helpers
+
+    private func findClashVergeActiveProfile() -> String? {
+        let profilesIndex = clashVergeDirectory.appendingPathComponent("profiles.yaml")
+        guard let content = try? String(contentsOf: profilesIndex, encoding: .utf8),
+              let currentUID = Self.parseTopLevelYAMLValue(forKey: "current", in: content),
+              !currentUID.isEmpty else {
+            return nil
+        }
+        let candidate = clashVergeDirectory
+            .appendingPathComponent("profiles", isDirectory: true)
+            .appendingPathComponent("\(currentUID).yaml")
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate.path : nil
+    }
+
+    private func findFlClashActiveProfile() -> String? {
+        let profilesDir = flClashDirectory.appendingPathComponent("profiles", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: profilesDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        let yamls = items.filter { url in
+            let ext = url.pathExtension.lowercased()
+            return ext == "yaml" || ext == "yml"
+        }
+        let sorted = yamls.sorted { lhs, rhs in
+            let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return lDate > rDate
+        }
+        return sorted.first?.path
+    }
+
+    private static func stripMatchingQuotes(_ value: String) -> String {
+        guard value.count >= 2 else { return value }
+        if (value.hasPrefix("'") && value.hasSuffix("'")) || (value.hasPrefix("\"") && value.hasSuffix("\"")) {
+            return String(value.dropFirst().dropLast())
+        }
+        return value
+    }
+
+    private static func firstNonNil(_ candidates: [String?]) -> String? {
+        for candidate in candidates {
+            if let value = candidate, !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+}

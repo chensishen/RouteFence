@@ -586,6 +586,73 @@ struct ClashValidationTests {
         #expect(updatedProviders == ["managed-apps-block", "managed-apps", "managed-apps-block", "managed-apps"])
     }
 
+    @Test("W9B: FlClashConfigPatcher.syncAndVerifyRuleProviders verifies live Clash provider counts and flags stale 0-rule providers")
+    func flClashSyncAndVerifyRuleProviders() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("routeguard-flclash-verify-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let hashedRulesDir = dir
+            .appendingPathComponent("profiles/providers/prof1/rules", isDirectory: true)
+        try FileManager.default.createDirectory(at: hashedRulesDir, withIntermediateDirectories: true)
+
+        let patcher = FlClashConfigPatcher(flClashDir: dir)
+        let managedHashFile = hashedRulesDir.appendingPathComponent(FlClashConfigPatcher.md5Hex(patcher.managedRuleFileURL.path))
+        let blockHashFile = hashedRulesDir.appendingPathComponent(FlClashConfigPatcher.md5Hex(patcher.blockRuleFileURL.path))
+        try "stale".write(to: managedHashFile, atomically: true, encoding: .utf8)
+        try "stale".write(to: blockHashFile, atomically: true, encoding: .utf8)
+
+        let app = ManagedApp(name: "Chrome", bundleID: "com.google.Chrome", bundlePath: "/Applications/Google Chrome.app")
+        let ruleSets = RuleGenerator.generate(apps: [app], masterEnabled: true, blockAllManaged: false)
+        let expectedManaged = ruleSets.managedRules.count
+        let expectedBlock = ruleSets.blockRules.count
+        #expect(expectedManaged > 0)
+        #expect(expectedBlock == 0)
+
+        let mock = MockClashController(ruleProviders: [
+            "managed-apps-block": ClashRuleProvider(name: "managed-apps-block", behavior: "classical", ruleCount: expectedBlock),
+            "managed-apps": ClashRuleProvider(name: "managed-apps", behavior: "classical", ruleCount: expectedManaged)
+        ])
+
+        // 1. Exact provider counts -> returns true, syncs rule files & calls updateRuleProvider for both
+        let verified = try await patcher.syncAndVerifyRuleProviders(
+            ruleSets: ruleSets,
+            expectedManagedCount: expectedManaged,
+            expectedBlockCount: expectedBlock,
+            client: mock
+        )
+        #expect(verified == true)
+        #expect(try String(contentsOf: patcher.managedRuleFileURL, encoding: .utf8) == ruleSets.managedYAML)
+        #expect(try String(contentsOf: managedHashFile, encoding: .utf8) == ruleSets.managedYAML)
+        #expect(try String(contentsOf: blockHashFile, encoding: .utf8) == ruleSets.blockYAML)
+        #expect(await mock.updatedRuleProviders == ["managed-apps-block", "managed-apps"])
+
+        // 2. Stale managed-apps ruleCount=0 -> returns false (caller falls back to applyAndReload)
+        await mock.setRuleProviders([
+            "managed-apps-block": ClashRuleProvider(name: "managed-apps-block", behavior: "classical", ruleCount: 0),
+            "managed-apps": ClashRuleProvider(name: "managed-apps", behavior: "classical", ruleCount: 0)
+        ])
+        let staleVerified = try await patcher.syncAndVerifyRuleProviders(
+            ruleSets: ruleSets,
+            expectedManagedCount: expectedManaged,
+            expectedBlockCount: expectedBlock,
+            client: mock
+        )
+        #expect(staleVerified == false)
+
+        // 3. Missing provider -> returns false
+        await mock.setRuleProviders([
+            "managed-apps": ClashRuleProvider(name: "managed-apps", behavior: "classical", ruleCount: expectedManaged)
+        ])
+        let missingVerified = try await patcher.syncAndVerifyRuleProviders(
+            ruleSets: ruleSets,
+            expectedManagedCount: expectedManaged,
+            expectedBlockCount: expectedBlock,
+            client: mock
+        )
+        #expect(missingVerified == false)
+    }
+
     @Test("OverrideSnippetGenerator produces FlClash YAML and Clash Verge JS snippets")
     func overrideSnippetGeneration() {
         let yaml = OverrideSnippetGenerator.generateFlClashYAMLSnippet(

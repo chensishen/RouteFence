@@ -809,6 +809,176 @@ struct WatchdogLineHealthTests {
         #expect(await recorder.autoHealEvents.count == 2)
     }
 
+    @Test("W9B: masterEnabled=false clears lineDownBlocked, suppresses alerts/auto-heal, and masterEnabled=true resets auto-heal cooldown")
+    func masterOffQuiescenceAndMasterOnResetsCooldown() async {
+        let mockClient = MockWatchdogClashClient()
+        await mockClient.setRules([
+            ClashRule(type: "IP-CIDR", payload: "198.51.100.10/32", proxy: "DIRECT"),
+            ClashRule(type: "RULE-SET", payload: "managed-apps-block", proxy: "REJECT"),
+            ClashRule(type: "RULE-SET", payload: "managed-apps", proxy: "SelectorGroup"),
+            ClashRule(type: "MATCH", payload: "", proxy: "DIRECT")
+        ])
+        let recorder = EventRecorder()
+
+        let watchdog = WatchdogService(
+            settings: makeSettings(outbound: "SelectorGroup"),
+            clashClient: mockClient,
+            tunInspector: { [TUNInterfaceInspector.TUNInterfaceInfo(name: "utun5", addresses: ["198.18.0.1"])] },
+            coreMonitor: CoreProcessMonitor { _, _ in "" },
+            autoHealCooldownSeconds: 15.0,
+            onBlockStateChanged: { blocked, reason in await recorder.recordBlock(blocked, reason) },
+            onAutoHealNeeded: { reasons in await recorder.recordAutoHeal(reasons) },
+            onAlert: { type, detail in await recorder.recordAlert(type, detail) }
+        )
+
+        let t0 = Date(timeIntervalSince1970: 9300)
+        // 1. Trigger lineDownBlocked while masterEnabled == true (rulesValid is true, so 0 auto-heals)
+        let initial = await watchdog.pollOnce(now: t0)
+        #expect(!initial.outboundSafety.isValid)
+        #expect(initial.rulesValid == true)
+        #expect(await watchdog.lineDownBlocked == true)
+        #expect(await recorder.blockEvents.count == 1)
+        #expect(await recorder.autoHealEvents.isEmpty)
+
+        // 2. Turn masterEnabled -> false: immediately clears lineDownBlocked and notifies callback
+        var masterOffSettings = makeSettings(outbound: "US-Oregon-WG")
+        masterOffSettings.masterEnabled = false
+        await watchdog.updateSettings(masterOffSettings)
+        #expect(await watchdog.lineDownBlocked == false)
+        #expect(await watchdog.lineDownReason == nil)
+        #expect(await recorder.blockEvents.count == 2)
+        #expect(await recorder.blockEvents.last?.0 == false)
+        #expect(await recorder.blockEvents.last?.1 == "围栏总开关已关闭")
+
+        // 3a. Poll while masterEnabled == false with tun.enable=false, invalid rules, and unsafe outbound:
+        // health still updates accurately, but lineDownBlocked stays false and NO tun_off/rule_missing/outbound_fallback or auto-heal fires
+        await mockClient.setConfig(ClashConfig(
+            mode: "global",
+            ipv6: false,
+            findProcessMode: "always",
+            allowLan: false,
+            tun: ClashTUNConfig(enable: false, stack: "gvisor", autoRoute: true),
+            dns: ClashDNSConfig(enable: true, ipv6: false, respectRules: true)
+        ))
+        await mockClient.setRules([ClashRule(type: "MATCH", payload: "", proxy: "DIRECT")])
+        await mockClient.setProviders([
+            "managed-apps-block": ClashRuleProvider(name: "managed-apps-block", behavior: "classical", ruleCount: 0),
+            "managed-apps": ClashRuleProvider(name: "managed-apps", behavior: "classical", ruleCount: 0)
+        ])
+        masterOffSettings.wgOutboundName = "SelectorGroup"
+        await watchdog.updateSettings(masterOffSettings)
+
+        let alertCountBeforeOffPoll = await recorder.alerts.count
+        let offHealth = await watchdog.pollOnce(now: t0.addingTimeInterval(1.0))
+        #expect(offHealth.coreReachable == true)
+        #expect(offHealth.tunConfigEnabled == false)
+        #expect(offHealth.isRuleMode == false)
+        #expect(offHealth.rulesValid == false)
+        #expect(await watchdog.lineDownBlocked == false)
+        #expect(await recorder.autoHealEvents.isEmpty)
+        #expect(await recorder.alerts.count == alertCountBeforeOffPoll)
+
+        // 3b. Even when VPN is active while masterEnabled == false, no rule_missing alert or auto-heal fires
+        await mockClient.setConfig(ClashConfig(
+            mode: "rule",
+            ipv6: false,
+            findProcessMode: "always",
+            allowLan: false,
+            tun: ClashTUNConfig(enable: true, stack: "gvisor", autoRoute: true),
+            dns: ClashDNSConfig(enable: true, ipv6: false, respectRules: true)
+        ))
+        let offWithVPNHealth = await watchdog.pollOnce(now: t0.addingTimeInterval(1.5))
+        #expect(offWithVPNHealth.isVPNActive == true)
+        #expect(offWithVPNHealth.rulesValid == false)
+        #expect(await recorder.autoHealEvents.isEmpty)
+        #expect(await recorder.alerts.count == alertCountBeforeOffPoll)
+
+        // 4. Turn masterEnabled -> true while VPN is already ON: masterEnabled transition resets cooldown and auto-heal fires immediately
+        var masterOnSettings = makeSettings(outbound: "US-Oregon-WG")
+        masterOnSettings.masterEnabled = true
+        await watchdog.updateSettings(masterOnSettings)
+        await watchdog.updateExpectedRuleCounts(managed: 11, block: 0)
+        let onHealth = await watchdog.pollOnce(now: t0.addingTimeInterval(2.0))
+        #expect(onHealth.isVPNActive == true)
+        #expect(onHealth.rulesValid == false)
+        #expect(await recorder.autoHealEvents.count == 1)
+    }
+
+    @Test("W9B: VPN OFF -> ON transition resets auto-heal cooldown and fires immediately on first VPN-ON poll")
+    func vpnOffToOnTransitionHealsImmediatelyWithinCooldown() async {
+        let mockClient = MockWatchdogClashClient()
+        await mockClient.setProviders([
+            "managed-apps-block": ClashRuleProvider(name: "managed-apps-block", behavior: "classical", ruleCount: 0),
+            "managed-apps": ClashRuleProvider(name: "managed-apps", behavior: "classical", ruleCount: 0)
+        ])
+        let recorder = EventRecorder()
+
+        final class MutableTUNBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var active: Bool
+            init(_ active: Bool) { self.active = active }
+            func get() -> [TUNInterfaceInspector.TUNInterfaceInfo] {
+                lock.lock()
+                defer { lock.unlock() }
+                return active ? [TUNInterfaceInspector.TUNInterfaceInfo(name: "utun5", addresses: ["198.18.0.1"])] : []
+            }
+            func set(_ active: Bool) {
+                lock.lock()
+                self.active = active
+                lock.unlock()
+            }
+        }
+        let tunBox = MutableTUNBox(true)
+
+        let watchdog = WatchdogService(
+            settings: makeSettings(outbound: "US-Oregon-WG"),
+            clashClient: mockClient,
+            tunInspector: { tunBox.get() },
+            coreMonitor: CoreProcessMonitor { _, _ in "" },
+            autoHealCooldownSeconds: 15.0,
+            onAutoHealNeeded: { reasons in await recorder.recordAutoHeal(reasons) }
+        )
+        await watchdog.updateExpectedRuleCounts(managed: 11, block: 0)
+
+        let t0 = Date(timeIntervalSince1970: 9400)
+        // 1. First poll: VPN is ON with stale rules -> auto-heal #1 fires (starts 15s cooldown)
+        _ = await watchdog.pollOnce(now: t0)
+        #expect(await recorder.autoHealEvents.count == 1)
+
+        // 2. Same VPN-ON state within 15s cooldown -> still rate-limited
+        _ = await watchdog.pollOnce(now: t0.addingTimeInterval(1.0))
+        #expect(await recorder.autoHealEvents.count == 1)
+
+        // 3. VPN turns OFF (tun.enable=false & utun disappears)
+        tunBox.set(false)
+        await mockClient.setConfig(ClashConfig(
+            mode: "rule",
+            ipv6: false,
+            findProcessMode: "always",
+            allowLan: false,
+            tun: ClashTUNConfig(enable: false, stack: "gvisor", autoRoute: true),
+            dns: ClashDNSConfig(enable: true, ipv6: false, respectRules: true)
+        ))
+        let offHealth = await watchdog.pollOnce(now: t0.addingTimeInterval(2.0))
+        #expect(offHealth.isVPNActive == false)
+
+        // 4. VPN turns ON just 3 seconds after auto-heal #1 (well inside 15s cooldown!)
+        // Must reset lastAutoHealAt and fire auto-heal #2 immediately on this very first VPN-ON poll!
+        tunBox.set(true)
+        await mockClient.setConfig(ClashConfig(
+            mode: "rule",
+            ipv6: false,
+            findProcessMode: "always",
+            allowLan: false,
+            tun: ClashTUNConfig(enable: true, stack: "gvisor", autoRoute: true),
+            dns: ClashDNSConfig(enable: true, ipv6: false, respectRules: true)
+        ))
+        let backOnHealth = await watchdog.pollOnce(now: t0.addingTimeInterval(3.0))
+        #expect(backOnHealth.isVPNActive == true)
+        #expect(backOnHealth.rulesValid == false)
+        #expect(await recorder.autoHealEvents.count == 2)
+    }
+
     @Test("W6C: updateClient resets lastProxies so switching client immediately emits fresh proxy snapshot")
     func updateClientResetsLastProxiesAndEmitsFreshSnapshot() async {
         let clientA = MockWatchdogClashClient()

@@ -114,6 +114,7 @@ public actor WatchdogService {
     private var expectedBlockRuleCount: Int = 0
     private var lastExternalCoreProcesses: [CoreProcessInfo] = []
     private var lastTUNInterfaces: [TUNInterfaceInspector.TUNInterfaceInfo] = []
+    private var previousLiveVPNActive: Bool = false
 
     private var pollingTask: Task<Void, Never>?
 
@@ -184,7 +185,8 @@ public actor WatchdogService {
         armed = false
     }
 
-    public func updateSettings(_ newSettings: AppSettings) {
+    public func updateSettings(_ newSettings: AppSettings) async {
+        let previousMasterEnabled = self.settings.masterEnabled
         let modeChanged = self.settings.accessMode != newSettings.accessMode
         let outboundChanged = self.settings.wgOutboundName != newSettings.wgOutboundName
             || self.settings.hasConfiguredOutbound != newSettings.hasConfiguredOutbound
@@ -200,9 +202,21 @@ public actor WatchdogService {
         }
 
         self.settings = newSettings
-        if !newSettings.masterEnabled && lineDownBlocked {
+
+        if !newSettings.masterEnabled {
+            let wasBlocked = lineDownBlocked
             lineDownBlocked = false
             lineDownReason = nil
+            if previousMasterEnabled {
+                activeAlertFlags.remove(.ruleMissing)
+                activeAlertFlags.remove(.outboundFallback)
+                activeAlertFlags.remove(.tunOff)
+            }
+            if wasBlocked {
+                await onBlockStateChanged?(false, "围栏总开关已关闭")
+            }
+        } else if !previousMasterEnabled && newSettings.masterEnabled {
+            lastAutoHealAt = nil
         }
     }
 
@@ -215,8 +229,14 @@ public actor WatchdogService {
     }
 
     public func updateExpectedRuleCounts(managed: Int, block: Int) {
-        expectedManagedRuleCount = max(0, managed)
-        expectedBlockRuleCount = max(0, block)
+        let newManaged = max(0, managed)
+        let newBlock = max(0, block)
+        if (expectedManagedRuleCount == 0 && newManaged > 0)
+            || (expectedBlockRuleCount == 0 && newBlock > 0) {
+            lastAutoHealAt = nil
+        }
+        expectedManagedRuleCount = newManaged
+        expectedBlockRuleCount = newBlock
     }
 
     public func setHandlers(
@@ -350,9 +370,15 @@ public actor WatchdogService {
 
         // 未武装且未配置专属出站时，仅更新被动 TUN 状态，不触发阻断或告警
         guard effectiveArmed else {
+            if !settings.masterEnabled && lineDownBlocked {
+                lineDownBlocked = false
+                lineDownReason = nil
+                await onBlockStateChanged?(false, "围栏总开关已关闭")
+            }
             health.tunInterfaceActive = tunActive
             health.tunAddresses = tunAddresses
             health.checkedAt = now
+            previousLiveVPNActive = health.isVPNActive
             let snapshot = liveVPNStatus()
             await onHealthUpdated?(health, snapshot)
             await notifyRunningClientSwitchIfNeeded(now: now)
@@ -389,6 +415,12 @@ public actor WatchdogService {
 
         let mode = config.mode ?? ""
         let tunConfigEnabled = config.tun?.enable ?? false
+        let liveVPNActive = tunActive && tunConfigEnabled
+        if !previousLiveVPNActive && liveVPNActive {
+            lastAutoHealAt = nil
+            consecutiveCoreFailures = 0
+            consecutiveProxiesFetchFailures = 0
+        }
         let ipv6Enabled = config.ipv6 ?? false
         let resolvedDNS = config.dns ?? readCachedDNSFallback(now: now)
         let dnsRespectRules = resolvedDNS?.respectRules ?? false
@@ -528,6 +560,7 @@ public actor WatchdogService {
             checkedAt: now
         )
         self.health = newHealth
+        previousLiveVPNActive = newHealth.isVPNActive
 
         // 8. 边沿触发告警
         await emitTransitionAlerts(for: newHealth, inReloadSuppression: inReloadSuppression)
@@ -608,6 +641,13 @@ public actor WatchdogService {
             health.checkedAt = now
         }
 
+        if !settings.masterEnabled && lineDownBlocked {
+            lineDownBlocked = false
+            lineDownReason = nil
+            await onBlockStateChanged?(false, "围栏总开关已关闭")
+        }
+
+        previousLiveVPNActive = health.isVPNActive
         let snapshot = liveVPNStatus()
         await onHealthUpdated?(health, snapshot)
         await notifyRunningClientSwitchIfNeeded(now: now)
@@ -722,23 +762,28 @@ public actor WatchdogService {
 
     private func emitTransitionAlerts(for status: HealthStatus, inReloadSuppression: Bool) async {
         let effectiveTUNActive = status.tunInterfaceActive && status.tunConfigEnabled
-        if !effectiveTUNActive {
-            let detail = !status.tunConfigEnabled
-                ? "当前 Clash 客户端未开启 TUN 模式（tun.enable=false）"
-                : "未检测到活跃的 VPN TUN 网卡（tun.enable=true）"
-            await emitAlertOnce(.tunOff, detail: detail)
-        } else {
-            activeAlertFlags.remove(.tunOff)
-        }
+        if settings.masterEnabled {
+            if !effectiveTUNActive {
+                let detail = !status.tunConfigEnabled
+                    ? "当前 Clash 客户端未开启 TUN 模式（tun.enable=false）"
+                    : "未检测到活跃的 VPN TUN 网卡（tun.enable=true）"
+                await emitAlertOnce(.tunOff, detail: detail)
+            } else {
+                activeAlertFlags.remove(.tunOff)
+            }
 
-        if effectiveTUNActive && (!status.rulesValid || !status.isRuleMode) {
-            if !inReloadSuppression {
-                let detail = status.ruleValidationIssues.isEmpty
-                    ? "Clash 当前模式为 \(status.mode)"
-                    : status.ruleValidationIssues.joined(separator: "；")
-                await emitAlertOnce(.ruleMissing, detail: detail)
+            if effectiveTUNActive && (!status.rulesValid || !status.isRuleMode) {
+                if !inReloadSuppression {
+                    let detail = status.ruleValidationIssues.isEmpty
+                        ? "Clash 当前模式为 \(status.mode)"
+                        : status.ruleValidationIssues.joined(separator: "；")
+                    await emitAlertOnce(.ruleMissing, detail: detail)
+                }
+            } else {
+                activeAlertFlags.remove(.ruleMissing)
             }
         } else {
+            activeAlertFlags.remove(.tunOff)
             activeAlertFlags.remove(.ruleMissing)
         }
 

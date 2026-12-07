@@ -116,6 +116,36 @@ public struct FlClashConfigPatcher: Sendable {
         return synced
     }
 
+    /// 写入规则文件、通过控制口刷新双规则集，并核验 Clash 内存中的实际规则条数是否与预期一致；
+    /// 若条数不符或 provider 缺失返回 `false`（调用方可立即回退执行完整 `applyAndReload`）。
+    public func syncAndVerifyRuleProviders(
+        ruleSets: GeneratedRuleSets,
+        expectedManagedCount: Int,
+        expectedBlockCount: Int,
+        hashedManagedPaths: [URL] = [],
+        hashedBlockPaths: [URL] = [],
+        client: any ClashAPIControlling
+    ) async throws -> Bool {
+        _ = try syncRuleFiles(
+            ruleSets: ruleSets,
+            hashedManagedPaths: hashedManagedPaths,
+            hashedBlockPaths: hashedBlockPaths,
+            onlyIfChanged: false
+        )
+
+        try await client.updateRuleProvider(name: blockProviderName)
+        try await client.updateRuleProvider(name: managedProviderName)
+
+        let providers = try await client.getRuleProviders().providers
+        guard let managedProvider = providers[managedProviderName],
+              let blockProvider = providers[blockProviderName] else {
+            return false
+        }
+
+        return (managedProvider.ruleCount ?? -1) == expectedManagedCount
+            && (blockProvider.ruleCount ?? -1) == expectedBlockCount
+    }
+
     /// 幂等修补 FlClash YAML 内容（不访问网络与磁盘，便于单元测试）
     public func patchConfigYAML(
         _ originalYAML: String,

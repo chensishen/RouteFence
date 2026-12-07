@@ -713,21 +713,40 @@ public final class AppCoordinator: ObservableObject {
     public func toggleMasterEnabled(_ enabled: Bool) async {
         guard settings.masterEnabled != enabled else { return }
         settings.masterEnabled = enabled
-        await persistSettings()
-        await watchdog.updateSettings(settings)
-        await trafficCollector?.beginReloadSuppression()
-
         let affectedApps = apps.filter(\.enabled)
-        await syncRulesToClash(suppressOfflineError: true)
-        await syncWatchdogExpectedRuleCounts()
-        if !enabled {
-            await closeConnectionsForApps(affectedApps)
-            flushDNSNonce += 1
-        }
-        await syncGuardianNow(forceFlushDNS: !enabled)
 
-        await trafficCollector?.endReloadSuppression()
-        recomputeProtectionEvaluation()
+        if !enabled {
+            isSmartNodeUnsafeSelection = false
+            smartNodeUnsafeReason = nil
+            await persistSettings()
+            await watchdog.updateSettings(settings)
+
+            // 关闭总开关时先让守护立即切入 .paused 释放路由并刷新 DNS，再清理 Clash 规则与存量连接
+            flushDNSNonce += 1
+            _ = await syncGuardianNow(forceFlushDNS: true)
+
+            await trafficCollector?.beginReloadSuppression()
+            await syncWatchdogExpectedRuleCounts()
+            await syncRulesToClash(suppressOfflineError: true, verifyAndAutoRepair: false)
+            await closeConnectionsForApps(affectedApps)
+            _ = await watchdog.pollOnce(forceDelayProbe: false)
+            await trafficCollector?.endReloadSuppression()
+            _ = await syncGuardianNow(forceFlushDNS: true)
+            recomputeProtectionEvaluation()
+        } else {
+            await persistSettings()
+            await watchdog.updateSettings(settings)
+
+            await withTransitionBarrier {
+                await trafficCollector?.beginReloadSuppression()
+                await syncRulesToClash(suppressOfflineError: true, verifyAndAutoRepair: true)
+                await syncWatchdogExpectedRuleCounts()
+                await closeConnectionsForApps(affectedApps)
+                _ = await watchdog.pollOnce(forceDelayProbe: false)
+                await trafficCollector?.endReloadSuppression()
+            }
+            recomputeProtectionEvaluation()
+        }
     }
 
     public func toggleLineEnabled(_ enabled: Bool) async {
@@ -738,10 +757,22 @@ public final class AppCoordinator: ObservableObject {
         await trafficCollector?.beginReloadSuppression()
 
         let affectedApps = apps.filter(\.enabled)
-        await syncRulesToClash(suppressOfflineError: true)
-        await syncWatchdogExpectedRuleCounts()
-        await closeConnectionsForApps(affectedApps)
-        await syncGuardianNow(forceFlushDNS: false)
+        if enabled {
+            // 恢复专属线路时先下调 block 预期条数，再清 Clash 阻断规则、断旧连、核验健康度并刷新 DNS
+            await syncWatchdogExpectedRuleCounts()
+            await syncRulesToClash(suppressOfflineError: true, verifyAndAutoRepair: settings.masterEnabled)
+            await closeConnectionsForApps(affectedApps)
+            flushDNSNonce += 1
+            _ = await watchdog.pollOnce(forceDelayProbe: false)
+            _ = await syncGuardianNow(forceFlushDNS: true)
+        } else {
+            // 关闭专属线路时先写入并校验 managed-apps-block，再上调预期条数并切断已有连接
+            await syncRulesToClash(suppressOfflineError: true, verifyAndAutoRepair: settings.masterEnabled)
+            await syncWatchdogExpectedRuleCounts()
+            await closeConnectionsForApps(affectedApps)
+            _ = await watchdog.pollOnce(forceDelayProbe: false)
+            _ = await syncGuardianNow(forceFlushDNS: false)
+        }
 
         await trafficCollector?.endReloadSuppression()
         recomputeProtectionEvaluation()
@@ -786,13 +817,7 @@ public final class AppCoordinator: ObservableObject {
             try await database?.upsertApp(newApp)
             apps.append(newApp)
             selectedAppID = newApp.id
-            await trafficCollector?.beginReloadSuppression()
-            await syncRulesToClash(suppressOfflineError: true)
-            await syncWatchdogExpectedRuleCounts()
-            await closeConnectionsForApps([newApp])
-            await syncGuardianNow(forceFlushDNS: false)
-            await trafficCollector?.endReloadSuppression()
-            recomputeProtectionEvaluation()
+            await syncAfterAppFenced([newApp])
             showNotice("已将「\(newApp.name)」加入围栏")
         } catch {
             lastErrorMessage = "添加应用失败：\(error.localizedDescription)"
@@ -806,16 +831,12 @@ public final class AppCoordinator: ObservableObject {
             if selectedAppID == app.id {
                 selectedAppID = apps.first?.id
             }
-            await trafficCollector?.beginReloadSuppression()
-            await syncRulesToClash(suppressOfflineError: true)
-            await syncWatchdogExpectedRuleCounts()
             if app.enabled {
-                await closeConnectionsForApps([app])
-                flushDNSNonce += 1
+                await syncAfterAppUnfenced([app], verifyClash: settings.masterEnabled)
+            } else {
+                await syncWatchdogExpectedRuleCounts()
+                recomputeProtectionEvaluation()
             }
-            await syncGuardianNow(forceFlushDNS: app.enabled)
-            await trafficCollector?.endReloadSuppression()
-            recomputeProtectionEvaluation()
             showNotice("已移除「\(app.name)」")
         } catch {
             lastErrorMessage = "移除应用失败：\(error.localizedDescription)"
@@ -830,16 +851,11 @@ public final class AppCoordinator: ObservableObject {
         let updated = apps[idx]
         do {
             try await database?.setAppEnabled(id: updated.id, enabled: enabled)
-            await trafficCollector?.beginReloadSuppression()
-            await syncRulesToClash(suppressOfflineError: true)
-            await syncWatchdogExpectedRuleCounts()
-            await closeConnectionsForApps([updated])
-            if !enabled {
-                flushDNSNonce += 1
+            if enabled {
+                await syncAfterAppFenced([updated])
+            } else {
+                await syncAfterAppUnfenced([updated], verifyClash: settings.masterEnabled)
             }
-            await syncGuardianNow(forceFlushDNS: !enabled)
-            await trafficCollector?.endReloadSuppression()
-            recomputeProtectionEvaluation()
         } catch {
             apps[idx].enabled = !enabled
             lastErrorMessage = "更新围栏状态失败：\(error.localizedDescription)"
@@ -869,13 +885,58 @@ public final class AppCoordinator: ObservableObject {
         do {
             try await database?.updateExtraPaths(id: appID, extraPaths: cleaned)
             apps[idx].extraPaths = cleaned
-            await syncRulesToClash(suppressOfflineError: true)
+            await trafficCollector?.beginReloadSuppression()
+            await syncRulesToClash(
+                suppressOfflineError: true,
+                verifyAndAutoRepair: settings.masterEnabled && apps[idx].enabled
+            )
             await syncWatchdogExpectedRuleCounts()
-            await syncGuardianNow(forceFlushDNS: false)
+            if apps[idx].enabled {
+                await closeConnectionsForApps([apps[idx]])
+            }
+            _ = await watchdog.pollOnce(forceDelayProbe: false)
+            _ = await syncGuardianNow(forceFlushDNS: false)
+            await trafficCollector?.endReloadSuppression()
+            recomputeProtectionEvaluation()
             showNotice("已更新「\(apps[idx].name)」的扩展路径")
         } catch {
             lastErrorMessage = "保存扩展路径失败：\(error.localizedDescription)"
         }
+    }
+
+    private func syncAfterAppFenced(_ targetApps: [ManagedApp]) async {
+        await trafficCollector?.beginReloadSuppression()
+        if settings.masterEnabled {
+            if !health.isVPNActive {
+                _ = await syncGuardianNow(forceFlushDNS: false)
+            }
+            await syncRulesToClash(suppressOfflineError: true, verifyAndAutoRepair: true)
+            await syncWatchdogExpectedRuleCounts()
+            await closeConnectionsForApps(targetApps)
+            _ = await watchdog.pollOnce(forceDelayProbe: false)
+            flushDNSNonce += 1
+            _ = await syncGuardianNow(forceFlushDNS: false)
+        } else {
+            await syncWatchdogExpectedRuleCounts()
+            _ = await syncGuardianNow(forceFlushDNS: false)
+        }
+        await trafficCollector?.endReloadSuppression()
+        recomputeProtectionEvaluation()
+    }
+
+    private func syncAfterAppUnfenced(_ targetApps: [ManagedApp], verifyClash: Bool) async {
+        await trafficCollector?.beginReloadSuppression()
+        await syncWatchdogExpectedRuleCounts()
+        flushDNSNonce += 1
+        if !health.isVPNActive || apps.allSatisfy({ !$0.enabled }) {
+            _ = await syncGuardianNow(forceFlushDNS: true)
+        }
+        await syncRulesToClash(suppressOfflineError: true, verifyAndAutoRepair: verifyClash)
+        await closeConnectionsForApps(targetApps)
+        _ = await watchdog.pollOnce(forceDelayProbe: false)
+        _ = await syncGuardianNow(forceFlushDNS: true)
+        await trafficCollector?.endReloadSuppression()
+        recomputeProtectionEvaluation()
     }
 
     // MARK: - Settings Persistence & One-Click Repair (R5, R6, R8, K5)
@@ -1242,7 +1303,7 @@ public final class AppCoordinator: ObservableObject {
         await watchdog.updateExpectedRuleCounts(managed: managedExpected, block: blockExpected)
     }
 
-    private func syncRulesToClash(suppressOfflineError: Bool) async {
+    private func syncRulesToClash(suppressOfflineError: Bool, verifyAndAutoRepair: Bool = false) async {
         let ruleSets = buildCurrentRuleSets()
         let outbound = settings.wgOutboundName.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -1262,13 +1323,55 @@ public final class AppCoordinator: ObservableObject {
             }
 
             guard let client = clashClient else { return }
+            var updateError: Error?
+            var updateSucceeded = false
             do {
                 try await client.updateRuleProvider(name: settings.blockRuleProviderName)
                 try await client.updateRuleProvider(name: settings.ruleProviderName)
+                updateSucceeded = true
             } catch {
-                if !suppressOfflineError && !Self.isOfflineClashError(error) {
-                    lastErrorMessage = "热更新 FlClash 规则集失败：\(error.localizedDescription)"
+                updateError = error
+            }
+
+            let isOfflineUpdateError = updateError.map(Self.isOfflineClashError) ?? false
+            var autoRepaired = false
+            if verifyAndAutoRepair && settings.masterEnabled && !isOfflineUpdateError && (health.coreReachable || updateSucceeded) {
+                if let providersResp = try? await client.getRuleProviders() {
+                    let providers = providersResp.providers
+                    let managedProvider = providers[settings.ruleProviderName]
+                    let blockProvider = providers[settings.blockRuleProviderName]
+                    let managedMatches = managedProvider != nil
+                        && (managedProvider?.ruleCount.map { $0 == ruleSets.managedRules.count } ?? true)
+                    let blockMatches = blockProvider != nil
+                        && (blockProvider?.ruleCount.map { $0 == ruleSets.blockRules.count } ?? true)
+
+                    if (!managedMatches || !blockMatches) && !outbound.isEmpty {
+                        await watchdog.beginConfigReload()
+                        do {
+                            let activeProfile = discovery.discoverFlClash()?.activeProfilePath.map { URL(fileURLWithPath: $0) }
+                            let result = try await patcher.applyAndReload(
+                                ruleSets: ruleSets,
+                                wgOutboundName: outbound,
+                                allowLAN: settings.allowLAN,
+                                activeProfileURL: activeProfile,
+                                client: client
+                            )
+                            settings.ruleProviderPath = result.managedRuleFileURL.path
+                            settings.blockRuleProviderPath = result.blockRuleFileURL.path
+                            await persistSettingsSilently()
+                            autoRepaired = true
+                        } catch {
+                            if !suppressOfflineError && !Self.isOfflineClashError(error) {
+                                lastErrorMessage = "自愈重载 FlClash 规则集失败：\(error.localizedDescription)"
+                            }
+                        }
+                        await watchdog.endConfigReload()
+                    }
                 }
+            }
+
+            if !autoRepaired, let updateError, !suppressOfflineError && !Self.isOfflineClashError(updateError) {
+                lastErrorMessage = "热更新 FlClash 规则集失败：\(updateError.localizedDescription)"
             }
 
         case .vergeController:
@@ -1915,6 +2018,8 @@ public final class AppCoordinator: ObservableObject {
     }
 
     private func handleWatchdogHealthUpdate(_ newHealth: HealthStatus, snapshot: LiveVPNStatus) async {
+        let wasVPNActive = self.health.isVPNActive
+        let wasFullyProtected = self.health.isFullyProtected
         let now = newHealth.checkedAt
         let healthChanged = !Self.healthEquivalentIgnoringTimestamp(self.health, newHealth)
         let snapshotChanged = !Self.liveVPNEquivalentIgnoringTimestamp(self.liveVPN, snapshot)
@@ -1958,17 +2063,50 @@ public final class AppCoordinator: ObservableObject {
             }
         }
 
+        let vpnJustTurnedOn = !wasVPNActive && newHealth.isVPNActive
+        let vpnJustTurnedOff = wasVPNActive && !newHealth.isVPNActive
+        let becameFullyProtected = !wasFullyProtected && newHealth.isFullyProtected
+
+        var calledSyncGuardian = false
+        if settings.masterEnabled {
+            if vpnJustTurnedOn {
+                await closeConnectionsForApps(apps.filter(\.enabled))
+                calledSyncGuardian = true
+                _ = await syncGuardianNow(forceFlushDNS: newHealth.isFullyProtected)
+                if (!newHealth.rulesValid || !newHealth.isRuleMode)
+                    && !isPatchingConfig && !isAutoHealing && !isTransitionBlocking {
+                    var reasons = newHealth.ruleValidationIssues
+                    if !newHealth.isRuleMode {
+                        reasons.append("Clash 当前模式为 \(newHealth.mode.isEmpty ? "未知" : newHealth.mode)（非 Rule 模式）")
+                    }
+                    let capturedReasons = reasons
+                    Task { @MainActor [weak self] in
+                        await self?.applyAutoHealIfNeeded(reasons: capturedReasons)
+                    }
+                }
+            } else if vpnJustTurnedOff {
+                calledSyncGuardian = true
+                _ = await syncGuardianNow(forceFlushDNS: true)
+            } else if becameFullyProtected {
+                await closeConnectionsForApps(apps.filter(\.enabled))
+                calledSyncGuardian = true
+                _ = await syncGuardianNow(forceFlushDNS: true)
+            }
+        }
+
         let currentVPNHealthy = newHealth.isVPNActive && newHealth.isRuleMode
         let currentOutboundValid = newHealth.outboundSafety.isValid
         let currentLineBlocked = snapshot.lineDownBlocked || isSmartNodeUnsafeSelection
         let currentTransitionBlocking = isTransitionBlocking
 
-        if lastSyncedGuardianVPNHealthy != currentVPNHealthy
-            || lastSyncedGuardianRulesValid != newHealth.rulesValid
-            || lastSyncedGuardianOutboundValid != currentOutboundValid
-            || lastSyncedGuardianLineDownBlocked != currentLineBlocked
-            || lastSyncedGuardianTransitionBlocking != currentTransitionBlocking {
-            await syncGuardianNow(forceFlushDNS: false)
+        if !calledSyncGuardian && (
+            lastSyncedGuardianVPNHealthy != currentVPNHealthy
+                || lastSyncedGuardianRulesValid != newHealth.rulesValid
+                || lastSyncedGuardianOutboundValid != currentOutboundValid
+                || lastSyncedGuardianLineDownBlocked != currentLineBlocked
+                || lastSyncedGuardianTransitionBlocking != currentTransitionBlocking
+        ) {
+            _ = await syncGuardianNow(forceFlushDNS: false)
         }
     }
 
@@ -1976,12 +2114,17 @@ public final class AppCoordinator: ObservableObject {
         liveVPN.lineDownBlocked = blocked
         liveVPN.lineDownReason = reason
         await trafficCollector?.beginReloadSuppression()
-        await syncRulesToClash(suppressOfflineError: true)
-        await syncWatchdogExpectedRuleCounts()
         if blocked {
+            await syncRulesToClash(suppressOfflineError: true, verifyAndAutoRepair: settings.masterEnabled)
+            await syncWatchdogExpectedRuleCounts()
             await closeConnectionsForApps(apps.filter(\.enabled))
+        } else {
+            await syncWatchdogExpectedRuleCounts()
+            await syncRulesToClash(suppressOfflineError: true, verifyAndAutoRepair: settings.masterEnabled)
+            await closeConnectionsForApps(apps.filter(\.enabled))
+            flushDNSNonce += 1
         }
-        await syncGuardianNow(forceFlushDNS: false)
+        _ = await syncGuardianNow(forceFlushDNS: !blocked)
         await trafficCollector?.endReloadSuppression()
         recomputeProtectionEvaluation()
     }

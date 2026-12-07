@@ -1,0 +1,61 @@
+name: Windows
+
+on:
+  push:
+    branches:
+      - main
+      - "chensishen/w11*"
+  pull_request:
+
+defaults:
+  run:
+    working-directory: windows
+
+jobs:
+  build:
+    name: Build & Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Assemble dist
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/RouteFence.exe dist/RouteFence.exe -Force
+          # 守护与探针保持 Cargo 目标名 rf-daemon.exe / rf-probe.exe，不改名。
+          Copy-Item target/release/rf-daemon.exe dist/rf-daemon.exe -Force
+          Copy-Item target/release/rf-probe.exe dist/rf-probe.exe -Force
+          $files = 'RouteFence.exe', 'rf-daemon.exe', 'rf-probe.exe'
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash (Join-Path dist $file) -Algorithm SHA256).Hash.ToLower()
+            "$hash  $file"
+          }
+          Set-Content -Path dist/SHA256SUMS -Value $lines -Encoding ascii
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: routefence-windows
+          path: windows/dist
+          if-no-files-found: error

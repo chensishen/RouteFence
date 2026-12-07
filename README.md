@@ -117,6 +117,28 @@ SWIFT_ARCHS="arm64 x86_64" ./scripts/build-app.sh
 
 ---
 
+## Windows 版本
+
+Windows 版以 **Rust 原生**实现，界面使用 `eframe` / `egui`，系统托盘使用 `tray-icon`。全部代码位于仓库的 `windows/` 目录（Cargo 工作区），详见 [`windows/README.md`](windows/README.md)。
+
+**源码位置**：`windows/crates/`（`rf-core` 核心库、`rf-proto` IPC 协议、`rf-daemon` 守护进程、`rf-probe` 探针、`rf-app` 应用层与界面）。
+
+**构建方式**：
+
+- 在 Windows 上：`cd windows` 后执行 `powershell -ExecutionPolicy Bypass -File scripts\build.ps1`。
+- 在 macOS 上交叉编译：`rustup target add x86_64-pc-windows-gnu`、`brew install mingw-w64`，然后 `cd windows && bash scripts/build-macos.sh`。
+- 产物输出到 `windows/dist/`，包含 `RouteFence.exe`、`rf-daemon.exe`、`rf-probe.exe`（保持各自 Cargo 目标名）与 `SHA256SUMS`。可执行文件的图标与版本信息资源由 `build.rs` 用纯 Rust 生成 PE 资源对象注入（不依赖 `windres`）。
+
+**功能范围**：围栏内应用管理（选择 `.exe` 加入围栏）、四步配置向导、流量统计（小时桶 / 天维度与自绘图表）、验证与告警（健康检查、出口 IP 探针、旁路巡检、历史告警）、设置，以及常驻系统托盘（关闭主窗口不退出进程、继续巡检，仅"退出"菜单才结束进程）。界面为简体中文。
+
+**已知限制（务必注意）**：
+
+1. **未在 Windows 上实测。** 整个 Windows 版是在 macOS 上交叉编译得到的，开发者没有在真实的 Windows 上运行过它。界面、系统托盘、WFP 断网守护的行为都未经运行验证，仅通过了能在主机上运行的单元测试与编译检查。
+2. **Windows 没有内置 mihomo 断网内核。** macOS 版在 VPN 离线时由内置 mihomo 接管路由来断网；Windows 版改为由 WFP 服务按应用阻断出站，行为不同。它要求 `RouteFenceGuardian` 服务已安装（由 `rf-daemon.exe` 安装注册），否则 VPN 离线时围栏内的应用会恢复普通联网。
+3. **守护服务具有管理员权限。** 安装 `RouteFenceGuardian` 需要管理员授权，它可以阻断本机任意应用的出站流量。
+
+---
+
 ## 项目文档索引
 
 - 开发规格总览：[RouteFence_线路围栏_开发文档.md](RouteFence_线路围栏_开发文档.md)

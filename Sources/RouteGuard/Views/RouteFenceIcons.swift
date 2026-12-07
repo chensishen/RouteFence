@@ -48,6 +48,12 @@ public enum RouteFenceIconLoader {
             }
         }
 
+        // Reuse the bundled AppIcon for the brand mark when a separate icon-brand.png is not provided
+        if asset == .brand, let appIconImage = image(for: .appIcon) {
+            cache[asset] = appIconImage
+            return appIconImage
+        }
+
         missingAssets.insert(asset)
         return nil
     }

@@ -89,8 +89,44 @@ func renderPNG(pixelSize: Int, draw: (CGContext, CGFloat, CGColorSpace) -> Void)
     return rep.representation(using: .png, properties: [:])
 }
 
+func hasTransparentCorners(_ image: CGImage) -> Bool {
+    guard image.alphaInfo != .none && image.alphaInfo != .noneSkipFirst && image.alphaInfo != .noneSkipLast else {
+        return false
+    }
+    var pixel: [UInt8] = [0, 0, 0, 255]
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: &pixel,
+        width: 1,
+        height: 1,
+        bitsPerComponent: 8,
+        bytesPerRow: 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else {
+        return false
+    }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+    // Sample top-left pixel directly via cropping (0, 0, 1, 1)
+    if let corner = image.cropping(to: CGRect(x: 0, y: 0, width: 1, height: 1)) {
+        pixel = [0, 0, 0, 255]
+        ctx.clear(CGRect(x: 0, y: 0, width: 1, height: 1))
+        ctx.draw(corner, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return pixel[3] < 16
+    }
+    return false
+}
+
 func drawSourcePNGIcon(_ image: CGImage, pixelSize: Int) -> Data? {
-    renderPNG(pixelSize: pixelSize) { ctx, size, colorSpace in
+    if hasTransparentCorners(image) {
+        // Source PNG is already framed on a transparent macOS squircle canvas: scale cleanly edge-to-edge
+        return renderPNG(pixelSize: pixelSize) { ctx, size, _ in
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
+        }
+    }
+
+    return renderPNG(pixelSize: pixelSize) { ctx, size, colorSpace in
         let inset = size * 0.08
         let bgRect = CGRect(x: inset, y: inset, width: size - inset * 2, height: size - inset * 2)
         let cornerRadius = bgRect.width * 0.225
@@ -101,10 +137,10 @@ func drawSourcePNGIcon(_ image: CGImage, pixelSize: Int) -> Data? {
         ctx.setShadow(
             offset: CGSize(width: 0, height: -size * 0.015),
             blur: max(1.0, size * 0.028),
-            color: CGColor(colorSpace: colorSpace, components: [0.0, 0.0, 0.0, 0.30])!
+            color: CGColor(colorSpace: colorSpace, components: [0.0, 0.0, 0.0, 0.24])!
         )
         ctx.addPath(bgPath)
-        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.0, 0.0, 0.0, 1.0])!)
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 1.0])!)
         ctx.fillPath()
         ctx.restoreGState()
 

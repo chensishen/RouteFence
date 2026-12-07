@@ -154,7 +154,8 @@ public struct MainWindowView: View {
                 RouteFenceIconView(
                     asset: tab.iconAsset,
                     fallbackSystemName: tab.systemImage,
-                    size: 18
+                    size: 18,
+                    tint: isSelected ? .blue : .blue.opacity(0.75)
                 )
                 Text(tab.rawValue)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .regular))

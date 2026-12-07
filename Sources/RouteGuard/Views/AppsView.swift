@@ -227,7 +227,7 @@ public struct AppsView: View {
                     asset: .emptyFence,
                     fallbackSystemName: "shield.lefthalf.filled",
                     size: 88,
-                    tint: .secondary
+                    tint: .blue
                 )
             }
 

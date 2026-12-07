@@ -313,13 +313,13 @@ public struct DiagnosticsView: View {
                         asset: .egressProbe,
                         fallbackSystemName: "network.badge.shield.half.filled",
                         size: 40,
-                        tint: .secondary
+                        tint: .blue
                     )
                     .frame(width: 52, height: 52)
-                    .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(AppleDesignTokens.hairlineBorder, lineWidth: 0.5)
+                            .strokeBorder(Color.blue.opacity(0.18), lineWidth: 0.5)
                     )
 
                     VStack(alignment: .leading, spacing: 3) {

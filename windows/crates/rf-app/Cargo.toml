@@ -1,0 +1,30 @@
+[package]
+name = "rf-app"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "rf_app"
+path = "src/lib.rs"
+
+# Windows 版主程序（Release 产物名为 `RouteFence.exe`，图标与版本信息资源由 `build.rs` 生成）。
+[[bin]]
+name = "RouteFence"
+path = "src/main.rs"
+
+[dependencies]
+rf-core = { path = "../rf-core" }
+rf-proto = { path = "../rf-proto" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde_json = "1"
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+# 仅 Windows 使用系统托盘；关闭默认的 libappindicator（Linux/GTK）特性。
+tray-icon = { version = "0.28", default-features = false }
+rfd = "0.18"
+
+[build-dependencies]
+# `build.rs` 用纯 Rust 生成 PE 资源目标文件（不依赖 rc.exe / windres），需要解码并缩放 PNG 图标。
+image = { version = "0.25", default-features = false, features = ["png"] }
+

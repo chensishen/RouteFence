@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import OSLog
 import RouteGuardCore
 
 private struct DaemonCLIOptions {
@@ -102,6 +103,7 @@ private final class DaemonLifecycleCoordinator: @unchecked Sendable {
     private let daemon: GuardianDaemon
     private let ipcServer: UnixIPCServer
     private let instanceLock: DaemonInstanceLock
+    private let logger: Logger
     private let controlQueue = DispatchQueue(label: "com.routeguard.daemon.lifecycle", qos: .userInitiated)
 
     private var sigTermSource: DispatchSourceSignal?
@@ -110,10 +112,16 @@ private final class DaemonLifecycleCoordinator: @unchecked Sendable {
     private var parentPollTimer: DispatchSourceTimer?
     private var terminated = false
 
-    init(daemon: GuardianDaemon, ipcServer: UnixIPCServer, instanceLock: DaemonInstanceLock) {
+    init(
+        daemon: GuardianDaemon,
+        ipcServer: UnixIPCServer,
+        instanceLock: DaemonInstanceLock,
+        logger: Logger
+    ) {
         self.daemon = daemon
         self.ipcServer = ipcServer
         self.instanceLock = instanceLock
+        self.logger = logger
     }
 
     func installSignalHandlers() {
@@ -123,14 +131,14 @@ private final class DaemonLifecycleCoordinator: @unchecked Sendable {
 
         let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: controlQueue)
         termSource.setEventHandler { [weak self] in
-            self?.shutdownAndExit(code: 0)
+            self?.shutdownAndExit(code: 0, reason: "SIGTERM")
         }
         termSource.resume()
         self.sigTermSource = termSource
 
         let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: controlQueue)
         intSource.setEventHandler { [weak self] in
-            self?.shutdownAndExit(code: 0)
+            self?.shutdownAndExit(code: 0, reason: "SIGINT")
         }
         intSource.resume()
         self.sigIntSource = intSource
@@ -141,7 +149,7 @@ private final class DaemonLifecycleCoordinator: @unchecked Sendable {
 
         // 立即探测父进程是否已退出
         if !isProcessAlive(pid: parentPID) {
-            shutdownAndExit(code: 0)
+            shutdownAndExit(code: 0, reason: "parent-already-exited(\(parentPID))")
             return
         }
 
@@ -152,7 +160,7 @@ private final class DaemonLifecycleCoordinator: @unchecked Sendable {
             queue: controlQueue
         )
         procSource.setEventHandler { [weak self] in
-            self?.shutdownAndExit(code: 0)
+            self?.shutdownAndExit(code: 0, reason: "parent-kqueue-exit(\(parentPID))")
         }
         procSource.resume()
         self.parentExitSource = procSource
@@ -163,18 +171,20 @@ private final class DaemonLifecycleCoordinator: @unchecked Sendable {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             if !self.isProcessAlive(pid: parentPID) || (getppid() == 1 && parentPID != 1) {
-                self.shutdownAndExit(code: 0)
+                self.shutdownAndExit(code: 0, reason: "parent-poll-exit(\(parentPID))")
             }
         }
         timer.resume()
         self.parentPollTimer = timer
     }
 
-    func shutdownAndExit(code: Int32) {
+    func shutdownAndExit(code: Int32, reason: String = "requested") {
         controlQueue.async { [weak self] in
             guard let self else { return }
             guard !self.terminated else { return }
             self.terminated = true
+
+            self.logger.notice("RouteGuardDaemon shutting down: reason=\(reason, privacy: .public) exitCode=\(code)")
 
             self.parentPollTimer?.cancel()
             self.parentPollTimer = nil
@@ -188,6 +198,7 @@ private final class DaemonLifecycleCoordinator: @unchecked Sendable {
             self.ipcServer.stop()
             self.daemon.shutdownAndCleanUp()
             self.instanceLock.release()
+            self.logger.notice("RouteGuardDaemon shutdown complete: exitCode=\(code)")
             Darwin.exit(code)
         }
     }
@@ -205,6 +216,33 @@ private func runRouteGuardDaemon() {
     if options.printVersion {
         print(RouteGuardPaths.daemonBinaryVersion)
         Darwin.exit(0)
+    }
+
+    let logger = Logger(subsystem: "com.routeguard.daemon", category: "lifecycle")
+
+    // 先捕获原始真实 UID/GID，用于 UnixIPCServer socket 属主与对端凭据白名单
+    let realUID = getuid()
+    let realGID = getgid()
+    let initialEUID = geteuid()
+
+    // setuid root 模式下，将 real UID/GID 一并提升为 0，确保子进程（mihomo / /sbin/route / killall）不因 uid!=0 触发 EPERM
+    var setgidError: Int32 = 0
+    var setuidError: Int32 = 0
+    if initialEUID == 0 && (realUID != 0 || realGID != 0) {
+        if Darwin.setgid(0) != 0 {
+            setgidError = errno
+        }
+        if Darwin.setuid(0) != 0 {
+            setuidError = errno
+        }
+    }
+
+    let watchedParentPID: pid_t = options.parentPID ?? (options.embedded ? getppid() : 0)
+    logger.notice(
+        "RouteGuardDaemon starting: pid=\(getpid()) realUID=\(realUID) realGID=\(realGID) initialEUID=\(initialEUID) uid=\(getuid()) euid=\(geteuid()) gid=\(getgid()) egid=\(getegid()) embedded=\(options.embedded) parentPID=\(watchedParentPID) socketPath=\(options.socketPath, privacy: .public)"
+    )
+    if setgidError != 0 || setuidError != 0 {
+        logger.error("RouteGuardDaemon privilege elevation incomplete: setgidErrno=\(setgidError) setuidErrno=\(setuidError)")
     }
 
     let mihomoPath = options.mihomoPath ?? GuardianDaemon.resolveDefaultMihomoPath()
@@ -230,25 +268,22 @@ private func runRouteGuardDaemon() {
         try instanceLock.acquire(at: lockPath)
         try daemon.start()
     } catch {
+        logger.error("RouteGuardDaemon startup failed: \(error.localizedDescription, privacy: .public)")
         fputs("RouteGuardDaemon startup failed: \(error.localizedDescription)\n", stderr)
         instanceLock.release()
         Darwin.exit(1)
     }
 
     // 确定授权连接的对端 UID / GID：
-    // setuid root 模式下，getuid()/getgid() 为启动守护的本机用户（RouteGuard.app）；始终允许 root (0)
-    let realUID = getuid()
-    let realGID = getgid()
-    var allowedUIDs: Set<uid_t> = [0, realUID]
-    var allowedGIDs: Set<gid_t> = [0, realGID]
+    // setuid root 模式下，realUID/realGID 为启动守护的本机用户（RouteGuard.app）；始终允许 root (0)
+    let allowedUIDs: Set<uid_t> = [0, realUID, geteuid()]
+    var allowedGIDs: Set<gid_t> = [0, realGID, getegid()]
     if let adminGroup = getgrnam("admin") {
         allowedGIDs.insert(adminGroup.pointee.gr_gid)
     }
     if let staffGroup = getgrnam("staff") {
         allowedGIDs.insert(staffGroup.pointee.gr_gid)
     }
-    // 确保 euid=0 下也能支持当前有效用户
-    allowedUIDs.insert(geteuid())
 
     let ipcServer = UnixIPCServer(
         socketPath: options.socketPath,
@@ -264,17 +299,20 @@ private func runRouteGuardDaemon() {
     let lifecycle = DaemonLifecycleCoordinator(
         daemon: daemon,
         ipcServer: ipcServer,
-        instanceLock: instanceLock
+        instanceLock: instanceLock,
+        logger: logger
     )
     shutdownBox.handler = {
-        lifecycle.shutdownAndExit(code: 0)
+        lifecycle.shutdownAndExit(code: 0, reason: "ipc-shutdown")
     }
 
     lifecycle.installSignalHandlers()
 
     do {
         try ipcServer.start()
+        logger.notice("RouteGuardDaemon IPC ready: socketPath=\(options.socketPath, privacy: .public) ownerUID=\(realUID) ownerGID=\(realGID)")
     } catch {
+        logger.error("RouteGuardDaemon IPC server start failed: \(error.localizedDescription, privacy: .public)")
         fputs("RouteGuardDaemon IPC server start failed: \(error.localizedDescription)\n", stderr)
         daemon.shutdownAndCleanUp()
         instanceLock.release()

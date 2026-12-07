@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import os
 import RouteGuardCore
 
 enum GuardianDaemonError: Error, LocalizedError {
@@ -25,6 +26,57 @@ enum GuardianDaemonError: Error, LocalizedError {
     }
 }
 
+/// 有界环形 stderr 缓冲（上限 2 KiB），用于安全捕获嵌入式 mihomo 启动/运行期诊断且绝不泄漏密钥
+private final class BoundedStderrBuffer: @unchecked Sendable {
+    private let maxBytes: Int
+    private let lock = NSLock()
+    private var storage = Data()
+    private let eofGroup = DispatchGroup()
+    private var didLeaveEOF = false
+
+    init(maxBytes: Int = 2048) {
+        self.maxBytes = maxBytes
+        self.eofGroup.enter()
+    }
+
+    func append(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        lock.lock()
+        storage.append(chunk)
+        if storage.count > maxBytes {
+            storage.removeFirst(storage.count - maxBytes)
+        }
+        lock.unlock()
+    }
+
+    func markEOF() {
+        lock.lock()
+        let shouldLeave = !didLeaveEOF
+        didLeaveEOF = true
+        lock.unlock()
+        if shouldLeave {
+            eofGroup.leave()
+        }
+    }
+
+    func waitForEOF(timeoutMilliseconds: Int = 50) {
+        _ = eofGroup.wait(timeout: .now() + .milliseconds(timeoutMilliseconds))
+    }
+
+    func snapshotRedacted(secret: String) -> String {
+        lock.lock()
+        let data = storage
+        lock.unlock()
+        guard !data.isEmpty else { return "" }
+        var text = String(decoding: data, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !secret.isEmpty {
+            text = text.replacingOccurrences(of: secret, with: "[REDACTED]")
+        }
+        return text
+    }
+}
+
 /// 内置无 VPN 断网守护核心引擎（管理运行时目录、配置文件、嵌入式 mihomo、非冲突路由与 Fail-Safe 兜底）
 final class GuardianDaemon: @unchecked Sendable {
     private enum MihomoMode: Equatable {
@@ -35,12 +87,17 @@ final class GuardianDaemon: @unchecked Sendable {
     let runtimeDirectory: String
     let mihomoBinaryPath: String
     private let routeController: RouteController
+    private let logger = Logger(subsystem: "com.routeguard.daemon", category: "engine")
     private let engineQueue = DispatchQueue(label: "com.routeguard.daemon.engine", qos: .userInitiated)
+    private let statusLock = NSLock()
     private let controllerSecret: String
 
+    private var cachedStatus: GuardianStatus
     private var currentConfig: GuardianConfig?
     private var currentState: GuardianState = .paused
     private var mihomoProcess: Process?
+    private var mihomoStderrBuffer: BoundedStderrBuffer?
+    private var mihomoStderrReadHandle: FileHandle?
     private var mihomoMode: MihomoMode = .stopped
     private var expectingMihomoTermination = false
     private var lastWrittenRulesContent: String?
@@ -71,6 +128,18 @@ final class GuardianDaemon: @unchecked Sendable {
         self.mihomoBinaryPath = mihomoBinaryPath
         self.routeController = routeController
         self.controllerSecret = GuardianConfigGenerator.generateRandomSecret()
+        self.cachedStatus = GuardianStatus(
+            state: .paused,
+            daemonPID: getpid(),
+            mihomoPID: nil,
+            mihomoRunning: false,
+            routesInstalled: false,
+            ipv6RoutesInstalled: false,
+            tunActive: false,
+            binaryVersion: RouteGuardPaths.daemonBinaryVersion,
+            lastError: nil,
+            updatedAt: Date()
+        )
         self.onShutdownComplete = onShutdownComplete
     }
 
@@ -106,6 +175,7 @@ final class GuardianDaemon: @unchecked Sendable {
                 self.routeMonitor = monitor
             } catch {
                 self.lastError = "KernelRouteMonitor start failed: \(error.localizedDescription)"
+                self.logger.error("KernelRouteMonitor start failed: \(error.localizedDescription, privacy: .public)")
             }
 
             // 启动 1.5s 周期对账定时器（作为 PF_ROUTE 的可靠兜底）
@@ -116,27 +186,44 @@ final class GuardianDaemon: @unchecked Sendable {
             }
             timer.resume()
             self.reconcileTimer = timer
+            publishStatusSnapshotLocked()
         }
     }
 
     /// 处理来自 UnixIPCServer 的请求（配置已在 IPC 边界消毒）
     func handleIPCRequest(_ request: GuardianIPCRequest) -> GuardianIPCResponse {
-        engineQueue.sync {
+        // `.status` 直接从轻量级 NSLock 快照读取，绝不阻塞在可能执行 mihomo 启动/route 变更的 engineQueue 上
+        if case .status = request.command {
+            statusLock.lock()
+            let snapshot = cachedStatus
+            statusLock.unlock()
+            return GuardianIPCResponse(
+                requestID: request.requestID,
+                ok: true,
+                status: snapshot
+            )
+        }
+
+        return engineQueue.sync {
             switch request.command {
             case .syncConfig(let rawConfig):
                 let sanitized = rawConfig.sanitized()
                 return handleSyncConfigLocked(requestID: request.requestID, config: sanitized)
 
             case .status:
+                statusLock.lock()
+                let snapshot = cachedStatus
+                statusLock.unlock()
                 return GuardianIPCResponse(
                     requestID: request.requestID,
                     ok: true,
-                    status: buildStatusLocked()
+                    status: snapshot
                 )
 
             case .flushDNS:
                 routeController.flushSystemDNSCache()
                 updatedAt = Date()
+                publishStatusSnapshotLocked()
                 return GuardianIPCResponse(
                     requestID: request.requestID,
                     ok: true,
@@ -400,6 +487,13 @@ final class GuardianDaemon: @unchecked Sendable {
         }
 
         updatedAt = Date()
+        publishStatusSnapshotLocked()
+
+        if previousState != currentState || isConfigSync {
+            logger.notice(
+                "Reconcile transition: trigger=\(trigger, privacy: .public) state=\(previousState.rawValue, privacy: .public)->\(self.currentState.rawValue, privacy: .public) liveTUNActive=\(liveTUNActive) routesInstalled=\(self.routesInstalled) ipv6RoutesInstalled=\(self.ipv6RoutesInstalled) tunActive=\(self.tunActive) lastError=\(self.lastError ?? "none", privacy: .public)"
+            )
+        }
     }
 
     private func transitionToPausedLocked(wasBlocking: Bool, shouldFlushDNS: Bool) {
@@ -421,6 +515,8 @@ final class GuardianDaemon: @unchecked Sendable {
         stopMihomoLocked()
         currentState = .paused
         lastError = nil
+        updatedAt = Date()
+        publishStatusSnapshotLocked()
 
         if shouldFlushDNS || wasBlocking {
             routeController.flushSystemDNSCache()
@@ -456,6 +552,8 @@ final class GuardianDaemon: @unchecked Sendable {
         )
         currentState = .yieldedToVPN
         lastError = nil
+        updatedAt = Date()
+        publishStatusSnapshotLocked()
 
         if shouldFlushDNS || wasBlocking {
             routeController.flushSystemDNSCache()
@@ -488,6 +586,7 @@ final class GuardianDaemon: @unchecked Sendable {
 
             if needsRestart {
                 startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
+                publishStatusSnapshotLocked()
                 guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 3.5)
             } else if let readyUTUN = routeController.findGuardianTUNInterface() {
                 guardianUTUN = readyUTUN
@@ -495,29 +594,36 @@ final class GuardianDaemon: @unchecked Sendable {
                 guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 1.5)
                 if guardianUTUN == nil {
                     startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
+                    publishStatusSnapshotLocked()
                     guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 3.5)
                 }
             }
         } else {
             // 从 paused / stopped / 崩溃恢复进入 ACTIVE 阻断态
             startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
+            publishStatusSnapshotLocked()
             guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 3.5)
         }
 
         // 等待守护 TUN (198.20.0.1) 就绪
         guard let activeGuardianUTUN = guardianUTUN else {
+            let stderrTail = currentMihomoStderrTail(waitForEOF: mihomoProcess?.isRunning != true)
+            let detail = stderrTail.isEmpty ? "" : " | mihomo stderr: \(stderrTail)"
             // Fail-Safe：守护 TUN 启动失败时立即卸载全部覆盖路由并刷新 DNS，绝不连带影响围栏外应用
-            failSafeDisengageLocked(reason: "Guardian TUN failed to become active within timeout; routes disengaged for fail-safe")
+            failSafeDisengageLocked(reason: "Guardian TUN failed to become active within timeout; routes disengaged for fail-safe\(detail)")
             return
         }
 
         // 确保 mihomo 在等待期间未崩溃退出
         guard mihomoProcess?.isRunning == true else {
-            failSafeDisengageLocked(reason: "Embedded mihomo exited before route engagement; routes disengaged for fail-safe")
+            let stderrTail = currentMihomoStderrTail(waitForEOF: true)
+            let detail = stderrTail.isEmpty ? "" : " | mihomo stderr: \(stderrTail)"
+            failSafeDisengageLocked(reason: "Embedded mihomo exited before route engagement; routes disengaged for fail-safe\(detail)")
             return
         }
 
         tunActive = true
+        publishStatusSnapshotLocked()
 
         // 安装或修复非冲突 +1 bit 拆分覆盖路由：
         // 1) 尚未安装或刚切入 blocking
@@ -532,6 +638,10 @@ final class GuardianDaemon: @unchecked Sendable {
         let routesMissingInKernel = shouldAuditKernelRoutes
             && !routeController.areIPv4OverrideRoutesIntact(interfaceName: activeGuardianUTUN)
 
+        if routesMissingInKernel {
+            logger.warning("Detected missing IPv4 override routes on \(activeGuardianUTUN, privacy: .public) during \(trigger, privacy: .public); reinstalling")
+        }
+
         if !routesInstalled || !wasAlreadyBlocking || interfaceChanged || needsIPv6Sync || routesMissingInKernel {
             suppressRouteEventsUntil = Date().addingTimeInterval(0.4)
             let outcome = routeController.installOverrideRoutes(
@@ -543,17 +653,27 @@ final class GuardianDaemon: @unchecked Sendable {
                 routesInstalled = true
                 ipv6RoutesInstalled = outcome.ipv6Installed
                 currentState = .blocking
-                lastError = outcome.failedCIDRs.isEmpty
-                    ? nil
-                    : "IPv6 override route partial failure: \(outcome.failedCIDRs.joined(separator: ", "))"
+                if outcome.failedCIDRs.isEmpty {
+                    lastError = nil
+                } else {
+                    lastError = "IPv6 override route partial failure: \(outcome.failedCIDRs.joined(separator: ", "))"
+                    logger.warning("Partial IPv6 route install failure on \(activeGuardianUTUN, privacy: .public): failedCIDRs=\(outcome.failedCIDRs.joined(separator: ", "), privacy: .public) details=\(outcome.errorDiagnostics.joined(separator: "; "), privacy: .public)")
+                }
+                updatedAt = Date()
+                publishStatusSnapshotLocked()
             } else {
+                let diagSummary = outcome.errorDiagnostics.prefix(4).joined(separator: "; ")
+                logger.error("Override route installation failed on \(activeGuardianUTUN, privacy: .public): failedCIDRs=\(outcome.failedCIDRs.joined(separator: ", "), privacy: .public) details=\(diagSummary, privacy: .public)")
+                let detailSuffix = diagSummary.isEmpty ? "" : " | \(diagSummary)"
                 failSafeDisengageLocked(
-                    reason: "Failed to install override routes (\(outcome.failedCIDRs.joined(separator: ", "))); disengaged for fail-safe"
+                    reason: "Failed to install override routes (\(outcome.failedCIDRs.joined(separator: ", "))); disengaged for fail-safe\(detailSuffix)"
                 )
                 return
             }
         } else {
             currentState = .blocking
+            updatedAt = Date()
+            publishStatusSnapshotLocked()
         }
 
         if shouldFlushDNS {
@@ -562,6 +682,7 @@ final class GuardianDaemon: @unchecked Sendable {
     }
 
     private func failSafeDisengageLocked(reason: String) {
+        logger.error("Fail-safe disengage triggered: \(reason, privacy: .public)")
         suppressRouteEventsUntil = Date().addingTimeInterval(0.25)
         routeController.disengageAllRoutes()
         suppressRouteEventsUntil = Date().addingTimeInterval(0.15)
@@ -572,6 +693,8 @@ final class GuardianDaemon: @unchecked Sendable {
         tunActive = false
         currentState = .paused
         lastError = reason
+        updatedAt = Date()
+        publishStatusSnapshotLocked()
     }
 
     private func performShutdownLocked() {
@@ -597,6 +720,7 @@ final class GuardianDaemon: @unchecked Sendable {
             routeController.flushSystemDNSCache()
         }
         updatedAt = Date()
+        publishStatusSnapshotLocked()
     }
 
     // MARK: - Embedded mihomo Lifecycle & 401 Orphan Cleanup
@@ -630,7 +754,10 @@ final class GuardianDaemon: @unchecked Sendable {
         cleanupOrphanGuardianMihomoIfNeeded()
 
         guard FileManager.default.isExecutableFile(atPath: mihomoBinaryPath) else {
-            lastError = GuardianDaemonError.mihomoBinaryMissing(mihomoBinaryPath).localizedDescription
+            let msg = GuardianDaemonError.mihomoBinaryMissing(mihomoBinaryPath).localizedDescription
+            lastError = msg
+            logger.error("\(msg, privacy: .public)")
+            publishStatusSnapshotLocked()
             return
         }
 
@@ -639,7 +766,20 @@ final class GuardianDaemon: @unchecked Sendable {
         process.arguments = ["-d", runtimeDirectory, "-f", configPath]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+
+        let stderrPipe = Pipe()
+        let stderrBuffer = BoundedStderrBuffer(maxBytes: 2048)
+        let readHandle = stderrPipe.fileHandleForReading
+        readHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                stderrBuffer.markEOF()
+                return
+            }
+            stderrBuffer.append(chunk)
+        }
+        process.standardError = stderrPipe
 
         expectingMihomoTermination = false
         process.terminationHandler = { [weak self] terminated in
@@ -649,15 +789,27 @@ final class GuardianDaemon: @unchecked Sendable {
         do {
             try process.run()
             self.mihomoProcess = process
+            self.mihomoStderrBuffer = stderrBuffer
+            self.mihomoStderrReadHandle = readHandle
             self.mihomoMode = mode
+            self.logger.notice("Started embedded mihomo pid=\(process.processIdentifier)")
+            publishStatusSnapshotLocked()
         } catch {
+            readHandle.readabilityHandler = nil
+            stderrBuffer.markEOF()
+            try? readHandle.close()
             self.mihomoProcess = nil
+            self.mihomoStderrBuffer = nil
+            self.mihomoStderrReadHandle = nil
             self.mihomoMode = .stopped
             self.lastError = "Failed to launch embedded mihomo: \(error.localizedDescription)"
+            self.logger.error("Failed to launch embedded mihomo: \(error.localizedDescription, privacy: .public)")
+            publishStatusSnapshotLocked()
         }
     }
 
     private func stopMihomoLocked() {
+        defer { cleanupMihomoStderrCaptureLocked() }
         guard let process = mihomoProcess else {
             mihomoMode = .stopped
             return
@@ -675,9 +827,11 @@ final class GuardianDaemon: @unchecked Sendable {
                 process.waitUntilExit()
             }
         }
+        mihomoStderrBuffer?.waitForEOF(timeoutMilliseconds: 50)
         mihomoProcess = nil
         mihomoMode = .stopped
         expectingMihomoTermination = false
+        publishStatusSnapshotLocked()
     }
 
     private func handleMihomoTermination(pid: Int32, status: Int32) {
@@ -685,23 +839,50 @@ final class GuardianDaemon: @unchecked Sendable {
             guard let self else { return }
             guard self.mihomoProcess?.processIdentifier == pid else { return }
             let expected = self.expectingMihomoTermination || self.isShuttingDown
+            let stderrTail = self.currentMihomoStderrTail(waitForEOF: true)
+            self.cleanupMihomoStderrCaptureLocked()
             self.mihomoProcess = nil
             self.mihomoMode = .stopped
             self.tunActive = false
 
-            if !expected && (self.currentState == .blocking || self.routesInstalled) {
-                // Fail-Safe：阻断态下 mihomo 意外崩溃，立即卸载所有覆盖路由并刷新 DNS
-                self.suppressRouteEventsUntil = Date().addingTimeInterval(0.25)
-                self.routeController.disengageAllRoutes()
-                self.suppressRouteEventsUntil = Date().addingTimeInterval(0.15)
-                self.routeController.flushSystemDNSCache()
-                self.routesInstalled = false
-                self.ipv6RoutesInstalled = false
-                self.currentState = .paused
-                self.lastError = "Embedded mihomo exited unexpectedly (status=\(status)); routes disengaged for fail-safe"
-                self.updatedAt = Date()
+            if !expected {
+                let stderrDetail = stderrTail.isEmpty ? "" : " | stderr: \(stderrTail)"
+                self.logger.error("Embedded mihomo exited unexpectedly: pid=\(pid) status=\(status)\(stderrDetail, privacy: .public)")
+                if self.currentState == .blocking || self.routesInstalled {
+                    // Fail-Safe：阻断态下 mihomo 意外崩溃，立即卸载所有覆盖路由并刷新 DNS
+                    self.suppressRouteEventsUntil = Date().addingTimeInterval(0.25)
+                    self.routeController.disengageAllRoutes()
+                    self.suppressRouteEventsUntil = Date().addingTimeInterval(0.15)
+                    self.routeController.flushSystemDNSCache()
+                    self.routesInstalled = false
+                    self.ipv6RoutesInstalled = false
+                    self.currentState = .paused
+                    self.lastError = "Embedded mihomo exited unexpectedly (status=\(status)); routes disengaged for fail-safe\(stderrDetail)"
+                } else {
+                    self.lastError = "Embedded mihomo exited unexpectedly (status=\(status))\(stderrDetail)"
+                }
             }
+            self.updatedAt = Date()
+            self.publishStatusSnapshotLocked()
         }
+    }
+
+    private func currentMihomoStderrTail(waitForEOF: Bool) -> String {
+        guard let buffer = mihomoStderrBuffer else { return "" }
+        if waitForEOF {
+            buffer.waitForEOF(timeoutMilliseconds: 50)
+        }
+        return buffer.snapshotRedacted(secret: controllerSecret)
+    }
+
+    private func cleanupMihomoStderrCaptureLocked() {
+        mihomoStderrReadHandle?.readabilityHandler = nil
+        mihomoStderrBuffer?.markEOF()
+        if let handle = mihomoStderrReadHandle {
+            try? handle.close()
+        }
+        mihomoStderrReadHandle = nil
+        mihomoStderrBuffer = nil
     }
 
     /// 检测 127.0.0.1:19099 是否被残留孤儿 mihomo 占口（HTTP 401 或非当前子进程占口）并清理
@@ -902,6 +1083,13 @@ final class GuardianDaemon: @unchecked Sendable {
         let tokens = firstLine.split(separator: " ")
         guard tokens.count >= 2, let statusCode = Int(tokens[1]) else { return nil }
         return statusCode
+    }
+
+    private func publishStatusSnapshotLocked() {
+        let snapshot = buildStatusLocked()
+        statusLock.lock()
+        cachedStatus = snapshot
+        statusLock.unlock()
     }
 
     private func buildStatusLocked() -> GuardianStatus {

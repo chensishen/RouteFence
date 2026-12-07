@@ -641,6 +641,53 @@ struct GuardianTests {
         #expect(inspectedIPs.contains("198.18.0.1"))
     }
 
+    // MARK: - 6. GuardianInstaller Socket Readiness
+
+    @Test("GuardianInstaller.isSocketPresent and waitForSocketReady reflect socket file presence and timeout quickly when absent")
+    func guardianInstallerSocketReadiness() async throws {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: "/tmp/rg-socket-ready-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let socketPath = root.appendingPathComponent("routeguard-daemon.sock").path
+        let paths = GuardianInstaller.Paths(
+            embeddedDirectory: root.appendingPathComponent("embedded").path,
+            installedDaemonPath: root.appendingPathComponent("embedded/RouteGuardDaemon").path,
+            installedMihomoPath: root.appendingPathComponent("embedded/mihomo").path,
+            daemonSocketPath: socketPath,
+            guardianRuntimeDirectory: root.appendingPathComponent("run").path,
+            legacyLaunchDaemonPlist: root.appendingPathComponent("legacy.plist").path,
+            stagingParentDirectory: root.path
+        )
+        let installer = GuardianInstaller(paths: paths) { _ in }
+
+        // 1. Socket absent -> isSocketPresent() == false, waitForSocketReady returns false quickly on timeout
+        #expect(!installer.isSocketPresent())
+        let absentStart = Date()
+        let absentReady = await installer.waitForSocketReady(timeoutSeconds: 0.12)
+        let absentElapsed = Date().timeIntervalSince(absentStart)
+        #expect(!absentReady)
+        #expect(absentElapsed < 1.0)
+
+        // 2. Socket appears asynchronously -> waitForSocketReady returns true once created
+        let creatorTask = Task {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            FileManager.default.createFile(atPath: socketPath, contents: Data())
+        }
+        let delayedReady = await installer.waitForSocketReady(timeoutSeconds: 1.0)
+        await creatorTask.value
+        #expect(delayedReady)
+        #expect(installer.isSocketPresent())
+
+        // 3. Socket already exists -> waitForSocketReady returns true immediately
+        let immediateStart = Date()
+        let immediateReady = await installer.waitForSocketReady(timeoutSeconds: 2.0)
+        let immediateElapsed = Date().timeIntervalSince(immediateStart)
+        #expect(immediateReady)
+        #expect(immediateElapsed < 0.1)
+    }
+
     private func ipv4ToUInt32(_ ip: String) -> UInt32 {
         let octets = ip.split(separator: ".").compactMap { UInt32($0) }
         precondition(octets.count == 4, "Invalid IPv4: \(ip)")

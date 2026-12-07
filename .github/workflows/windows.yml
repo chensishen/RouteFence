@@ -57,12 +57,14 @@ jobs:
           # 守护与探针保持 Cargo 目标名 rf-daemon.exe / rf-probe.exe，不改名。
           Copy-Item target/release/rf-daemon.exe dist/rf-daemon.exe -Force
           Copy-Item target/release/rf-probe.exe dist/rf-probe.exe -Force
-          $files = 'RouteFence.exe', 'rf-daemon.exe', 'rf-probe.exe'
-          $lines = foreach ($file in $files) {
-            $hash = (Get-FileHash (Join-Path dist $file) -Algorithm SHA256).Hash.ToLower()
-            "$hash  $file"
-          }
-          Set-Content -Path dist/SHA256SUMS -Value $lines -Encoding ascii
+
+      - name: Write SHA256SUMS
+        shell: bash
+        # 用 Git Bash 的 sha256sum 生成 LF 换行的校验文件；PowerShell 的 Set-Content 会写成 CRLF，
+        # 导致 `shasum -c` 把回车当作文件名的一部分而校验失败。
+        run: |
+          cd dist
+          sha256sum RouteFence.exe rf-daemon.exe rf-probe.exe > SHA256SUMS
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

@@ -10,14 +10,14 @@ APP_VERSION="${APP_VERSION:-0.2.0}"
 APP_BUILD="${APP_BUILD:-1}"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 OUTPUT_DIR="${OUTPUT_DIR:-${REPO_ROOT}/dist}"
-APP_BUNDLE="${OUTPUT_DIR}/RouteGuard.app"
+APP_BUNDLE="${OUTPUT_DIR}/RouteFence.app"
 
 read -r -a ARCH_LIST <<< "${SWIFT_ARCHS}"
 if [[ ${#ARCH_LIST[@]} -eq 0 ]]; then
     ARCH_LIST=("arm64")
 fi
 
-echo "==> Building RouteFence (RouteGuard.app v${APP_VERSION}) for arch(s): ${ARCH_LIST[*]}"
+echo "==> Building RouteFence (RouteFence.app v${APP_VERSION}) for arch(s): ${ARCH_LIST[*]}"
 
 PRODUCTS=("RouteGuard" "RouteGuardDaemon" "EgressProbe")
 TMP_BIN_DIR="$(mktemp -d)"
@@ -53,11 +53,11 @@ mkdir -p \
     "${APP_BUNDLE}/Contents/Helpers" \
     "${APP_BUNDLE}/Contents/Resources"
 
-cp "${TMP_BIN_DIR}/RouteGuard" "${APP_BUNDLE}/Contents/MacOS/RouteGuard"
+cp "${TMP_BIN_DIR}/RouteGuard" "${APP_BUNDLE}/Contents/MacOS/RouteFence"
 cp "${TMP_BIN_DIR}/RouteGuardDaemon" "${APP_BUNDLE}/Contents/Helpers/RouteGuardDaemon"
 cp "${TMP_BIN_DIR}/EgressProbe" "${APP_BUNDLE}/Contents/Helpers/EgressProbe"
 chmod 755 \
-    "${APP_BUNDLE}/Contents/MacOS/RouteGuard" \
+    "${APP_BUNDLE}/Contents/MacOS/RouteFence" \
     "${APP_BUNDLE}/Contents/Helpers/RouteGuardDaemon" \
     "${APP_BUNDLE}/Contents/Helpers/EgressProbe"
 
@@ -77,10 +77,26 @@ else
     echo "WARNING: mihomo binary not supplied (set MIHOMO_BIN or place at packaging/mihomo); skipping Contents/Helpers/mihomo." >&2
 fi
 
+# Bundle custom PNG icon assets when Assets/Icons/*.png exists
+if [[ -d "${REPO_ROOT}/Assets/Icons" ]]; then
+    shopt -s nullglob
+    ICON_PNGS=("${REPO_ROOT}/Assets/Icons"/*.png)
+    shopt -u nullglob
+    if [[ ${#ICON_PNGS[@]} -gt 0 ]]; then
+        echo "==> Bundling custom icon assets into Contents/Resources/Icons"
+        mkdir -p "${APP_BUNDLE}/Contents/Resources/Icons"
+        cp "${ICON_PNGS[@]}" "${APP_BUNDLE}/Contents/Resources/Icons/"
+    fi
+fi
+
 # Generate AppIcon.icns when iconutil is available
 if command -v iconutil >/dev/null 2>&1; then
     echo "==> Generating AppIcon.icns"
-    swift "${SCRIPT_DIR}/generate-icon.swift" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+    if [[ -f "${REPO_ROOT}/Assets/Icons/AppIcon.png" ]]; then
+        swift "${SCRIPT_DIR}/generate-icon.swift" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns" "${REPO_ROOT}/Assets/Icons/AppIcon.png"
+    else
+        swift "${SCRIPT_DIR}/generate-icon.swift" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+    fi
 else
     echo "WARNING: iconutil not found; skipping AppIcon.icns generation." >&2
 fi
@@ -96,7 +112,7 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key>
     <string>RouteFence</string>
     <key>CFBundleExecutable</key>
-    <string>RouteGuard</string>
+    <string>RouteFence</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>

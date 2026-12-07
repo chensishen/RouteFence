@@ -44,7 +44,7 @@ public struct AppsView: View {
 
             Spacer()
 
-            HStack(spacing: 6) {
+            HStack(spacing: 7) {
                 Text("围栏总开关")
                     .font(.system(size: 12, weight: .medium))
                 Toggle("", isOn: Binding(
@@ -55,11 +55,18 @@ public struct AppsView: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(
+                Color(nsColor: .controlBackgroundColor).opacity(0.9),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(AppleDesignTokens.hairlineBorder, lineWidth: 0.5)
+            )
 
-            HStack(spacing: 6) {
+            HStack(spacing: 7) {
                 Text("专属线路")
                     .font(.system(size: 12, weight: .medium))
                 Toggle("", isOn: Binding(
@@ -71,9 +78,16 @@ public struct AppsView: View {
                 .controlSize(.small)
                 .disabled(!coordinator.settings.masterEnabled)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(
+                Color(nsColor: .controlBackgroundColor).opacity(0.9),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(AppleDesignTokens.hairlineBorder, lineWidth: 0.5)
+            )
 
             Button {
                 presentAddAppPanel()
@@ -83,22 +97,23 @@ public struct AppsView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.regular)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 13)
+        .background(.bar)
     }
 
     // MARK: - Left Apps List
 
     private var appsListPane: some View {
         ScrollView {
-            LazyVStack(spacing: 6) {
+            LazyVStack(spacing: 7) {
                 ForEach(coordinator.apps) { app in
                     appRow(app)
                 }
             }
             .padding(12)
         }
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
+        .background(Color(nsColor: .underPageBackgroundColor).opacity(0.55))
     }
 
     private func appRow(_ app: ManagedApp) -> some View {
@@ -107,10 +122,10 @@ public struct AppsView: View {
         let today = coordinator.todayAppSummaries[app.id] ?? TrafficSummary(appID: app.id)
         let activeConns = coordinator.perAppActiveCounts[app.id] ?? 0
 
-        return HStack(spacing: 10) {
-            AppIconView(bundlePath: app.bundlePath, size: 32)
+        return HStack(spacing: 11) {
+            AppIconView(bundlePath: app.bundlePath, size: 34)
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 3.5) {
                 HStack(spacing: 6) {
                     Text(app.name)
                         .font(.system(size: 13, weight: .semibold))
@@ -127,9 +142,11 @@ public struct AppsView: View {
                 HStack(spacing: 8) {
                     Text("今日 ↑ \(RouteFenceFormatters.bytes(today.upBytes))  ↓ \(RouteFenceFormatters.bytes(today.downBytes))")
                         .font(.system(size: 10.5, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
                     Text("· \(activeConns) 活跃")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 10.5, weight: activeConns > 0 ? .medium : .regular))
+                        .monospacedDigit()
                         .foregroundStyle(activeConns > 0 ? Color.accentColor : Color.secondary)
                 }
             }
@@ -147,15 +164,21 @@ public struct AppsView: View {
             .controlSize(.small)
             .help(app.enabled ? "移出围栏" : "加入围栏")
         }
-        .padding(10)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 10)
         .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(isSelected ? Color.accentColor.opacity(0.14) : Color(nsColor: .controlBackgroundColor))
+            RoundedRectangle(cornerRadius: AppleDesignTokens.innerCornerRadius, style: .continuous)
+                .fill(isSelected ? Color.accentColor.opacity(0.14) : Color(nsColor: .controlBackgroundColor).opacity(0.9))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(isSelected ? Color.accentColor.opacity(0.6) : Color.secondary.opacity(0.15), lineWidth: 1)
+            RoundedRectangle(cornerRadius: AppleDesignTokens.innerCornerRadius, style: .continuous)
+                .strokeBorder(
+                    isSelected ? Color.accentColor.opacity(0.55) : AppleDesignTokens.hairlineBorder,
+                    lineWidth: isSelected ? 1 : 0.5
+                )
         )
+        .appleHoverHighlight(cornerRadius: AppleDesignTokens.innerCornerRadius, hoverOpacity: isSelected ? 0 : 0.035)
+        .shadow(color: Color.black.opacity(isSelected ? 0.06 : 0.03), radius: 4, x: 0, y: 1)
         .contentShape(Rectangle())
         .onTapGesture {
             coordinator.selectedAppID = app.id
@@ -183,19 +206,41 @@ public struct AppsView: View {
     }
 
     private var emptyStateView: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "shield.lefthalf.filled")
-                .font(.system(size: 42))
-                .foregroundStyle(.secondary)
+        VStack(spacing: 16) {
+            ZStack {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                Color.accentColor.opacity(0.18),
+                                Color.teal.opacity(0.07),
+                                Color.clear
+                            ],
+                            center: .center,
+                            startRadius: 10,
+                            endRadius: 72
+                        )
+                    )
+                    .frame(width: 144, height: 144)
 
-            Text("围栏内尚无应用")
-                .font(.title3.weight(.semibold))
+                RouteFenceIconView(
+                    asset: .emptyFence,
+                    fallbackSystemName: "shield.lefthalf.filled",
+                    size: 88,
+                    tint: .secondary
+                )
+            }
 
-            Text("添加 `.app` 并开启「加入围栏」后，该应用的全部 TCP / UDP / DNS 流量将仅经由专属 WireGuard 线路通行；线路或 VPN 失效时自动封闭断网，绝不回退本地直连。")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 460)
+            VStack(spacing: 6) {
+                Text("围栏内尚无应用")
+                    .font(.title3.weight(.semibold))
+
+                Text("添加 `.app` 并开启「加入围栏」后，该应用的全部 TCP / UDP / DNS 流量将仅经由专属 WireGuard 线路通行；线路或 VPN 失效时自动封闭断网，绝不回退本地直连。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 460)
+            }
 
             Button {
                 presentAddAppPanel()
@@ -203,9 +248,10 @@ public struct AppsView: View {
                 Label("添加第一个应用", systemImage: "plus")
             }
             .buttonStyle(.borderedProminent)
+            .controlSize(.large)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding()
+        .padding(24)
     }
 
     // MARK: - NSOpenPanel

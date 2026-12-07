@@ -4,11 +4,48 @@ import CoreGraphics
 import Foundation
 
 // Pure Swift (AppKit/CoreGraphics) AppIcon generator for RouteFence（线路围栏）
-// Draws a crisp macOS squircle shield + fence vector icon and compiles it to .icns via iconutil.
+// Usage: swift scripts/generate-icon.swift [output.icns] [source_png]
+// Renders a custom source PNG inside the standard macOS squircle optical canvas,
+// or falls back to procedural CoreGraphics drawing when no source PNG exists.
 
 let outputPath: String = CommandLine.arguments.count > 1
     ? CommandLine.arguments[1]
     : "dist/AppIcon.icns"
+
+let explicitSourcePath: String? = CommandLine.arguments.count > 2
+    ? CommandLine.arguments[2]
+    : nil
+
+let repoRootURL = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+
+func resolveSourcePNGURL() -> URL? {
+    let fm = FileManager.default
+    var candidates: [URL] = []
+
+    if let explicitSourcePath, !explicitSourcePath.isEmpty {
+        candidates.append(URL(fileURLWithPath: explicitSourcePath))
+    }
+    candidates.append(repoRootURL.appendingPathComponent("Assets/Icons/AppIcon.png"))
+    candidates.append(
+        URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+            .appendingPathComponent("Assets/Icons/AppIcon.png")
+    )
+
+    return candidates.first { fm.fileExists(atPath: $0.path) }
+}
+
+func loadCGImage(at url: URL) -> CGImage? {
+    guard let data = try? Data(contentsOf: url),
+          let bitmap = NSBitmapImageRep(data: data) else {
+        return nil
+    }
+    return bitmap.cgImage
+}
+
+let resolvedSourceURL = resolveSourcePNGURL()
+let sourceCGImage = resolvedSourceURL.flatMap(loadCGImage(at:))
 
 let outputURL = URL(fileURLWithPath: outputPath)
 let tempDir = FileManager.default.temporaryDirectory
@@ -18,7 +55,7 @@ let iconsetURL = tempDir.appendingPathComponent("AppIcon.iconset", isDirectory: 
 try FileManager.default.createDirectory(at: iconsetURL, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: tempDir) }
 
-func drawIcon(pixelSize: Int) -> Data? {
+func renderPNG(pixelSize: Int, draw: (CGContext, CGFloat, CGColorSpace) -> Void) -> Data? {
     let size = CGFloat(pixelSize)
     guard let rep = NSBitmapImageRep(
         bitmapDataPlanes: nil,
@@ -46,6 +83,63 @@ func drawIcon(pixelSize: Int) -> Data? {
     ctx.setShouldAntialias(true)
 
     let colorSpace = CGColorSpaceCreateDeviceRGB()
+    draw(ctx, size, colorSpace)
+
+    NSGraphicsContext.restoreGraphicsState()
+    return rep.representation(using: .png, properties: [:])
+}
+
+func drawSourcePNGIcon(_ image: CGImage, pixelSize: Int) -> Data? {
+    renderPNG(pixelSize: pixelSize) { ctx, size, colorSpace in
+        let inset = size * 0.08
+        let bgRect = CGRect(x: inset, y: inset, width: size - inset * 2, height: size - inset * 2)
+        let cornerRadius = bgRect.width * 0.225
+        let bgPath = CGPath(roundedRect: bgRect, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
+
+        // Subtle macOS Dock/Finder drop shadow inside the optical margin
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -size * 0.015),
+            blur: max(1.0, size * 0.028),
+            color: CGColor(colorSpace: colorSpace, components: [0.0, 0.0, 0.0, 0.30])!
+        )
+        ctx.addPath(bgPath)
+        ctx.setFillColor(CGColor(colorSpace: colorSpace, components: [0.0, 0.0, 0.0, 1.0])!)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // Aspect-fill source artwork clipped to the standard squircle canvas
+        ctx.saveGState()
+        ctx.addPath(bgPath)
+        ctx.clip()
+        ctx.interpolationQuality = .high
+
+        let imgW = CGFloat(image.width)
+        let imgH = CGFloat(image.height)
+        let scale = max(bgRect.width / max(1, imgW), bgRect.height / max(1, imgH))
+        let drawW = imgW * scale
+        let drawH = imgH * scale
+        let drawRect = CGRect(
+            x: bgRect.midX - drawW * 0.5,
+            y: bgRect.midY - drawH * 0.5,
+            width: drawW,
+            height: drawH
+        )
+        ctx.draw(image, in: drawRect)
+        ctx.restoreGState()
+
+        // Crisp translucent rim highlight
+        ctx.saveGState()
+        ctx.addPath(bgPath)
+        ctx.setStrokeColor(CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 0.18])!)
+        ctx.setLineWidth(max(1.0, size * 0.012))
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+}
+
+func drawProceduralIcon(pixelSize: Int) -> Data? {
+    renderPNG(pixelSize: pixelSize) { ctx, size, colorSpace in
 
     // 1. macOS app icon squircle canvas (inset ~8% for Apple icon optical grid)
     let inset = size * 0.08
@@ -175,9 +269,7 @@ func drawIcon(pixelSize: Int) -> Data? {
     ctx.setLineJoin(.round)
     ctx.strokePath()
     ctx.restoreGState()
-
-    NSGraphicsContext.restoreGraphicsState()
-    return rep.representation(using: .png, properties: [:])
+    }
 }
 
 let specs: [(name: String, pixels: Int)] = [
@@ -194,7 +286,12 @@ let specs: [(name: String, pixels: Int)] = [
 ]
 
 for spec in specs {
-    guard let pngData = drawIcon(pixelSize: spec.pixels) else {
+    let pngData: Data? = if let sourceCGImage {
+        drawSourcePNGIcon(sourceCGImage, pixelSize: spec.pixels)
+    } else {
+        drawProceduralIcon(pixelSize: spec.pixels)
+    }
+    guard let pngData else {
         fputs("Failed to render \(spec.name)\n", stderr)
         exit(1)
     }
@@ -215,4 +312,8 @@ guard iconutil.terminationStatus == 0 else {
     exit(iconutil.terminationStatus)
 }
 
-print("Generated AppIcon: \(outputURL.path)")
+if sourceCGImage != nil, let resolvedSourceURL {
+    print("Generated AppIcon from \(resolvedSourceURL.path): \(outputURL.path)")
+} else {
+    print("Generated AppIcon (procedural fallback): \(outputURL.path)")
+}

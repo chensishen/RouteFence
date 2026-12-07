@@ -1,6 +1,6 @@
 # 应用构建、签名与 DMG 打包指南
 
-本文档说明如何构建 `RouteGuard.app`（显示名 **RouteFence**）与压缩 `.dmg` 分发镜像，以及捆绑 `mihomo` 时的开源协议合规要求。
+本文档说明如何构建 `RouteFence.app`（内部 SwiftPM 主执行目标为 `RouteGuard`）与压缩 `.dmg` 分发镜像，以及捆绑 `mihomo` 时的开源协议合规要求。
 
 ## 1. 快速构建 `.app`
 
@@ -12,13 +12,14 @@
 脚本会依次执行：
 
 1. 编译 Release 产物：`RouteGuard`、`RouteGuardDaemon`、`EgressProbe`。
-2. 调用 `scripts/generate-icon.swift` 与 `iconutil` 生成 `Contents/Resources/AppIcon.icns`。
-3. 组装 `dist/RouteGuard.app`：
-   - `Contents/MacOS/RouteGuard`
+2. 若存在 `Assets/Icons/*.png`，复制到 `Contents/Resources/Icons/`；并调用 `scripts/generate-icon.swift`（优先读取 `Assets/Icons/AppIcon.png`，缺失时回退内建矢量绘制）与 `iconutil` 生成 `Contents/Resources/AppIcon.icns`。
+3. 组装 `dist/RouteFence.app`：
+   - `Contents/MacOS/RouteFence`（由 SwiftPM `RouteGuard` 产物复制）
    - `Contents/Helpers/RouteGuardDaemon`
    - `Contents/Helpers/EgressProbe`
    - `Contents/Helpers/mihomo`（可选，见下文）
-   - `Contents/Info.plist`：`CFBundleDisplayName` / `CFBundleName` 为 `RouteFence`，**不包含** `LSUIElement=true`（确保 Dock 与 ⌘Tab 可见）。
+   - `Contents/Resources/Icons/*.png`（可选，存在 `Assets/Icons/*.png` 时自动打入）
+   - `Contents/Info.plist`：`CFBundleExecutable` / `CFBundleDisplayName` / `CFBundleName` 为 `RouteFence`，`CFBundleIdentifier` 保持 `com.routeguard.app`，**不包含** `LSUIElement=true`（确保 Dock 与 ⌘Tab 可见）。
 4. 执行由内而外代码签名（先签 Helpers，再签 `.app`）并运行 `codesign --verify --deep --strict`。
 
 ### 捆绑内置 `mihomo`
@@ -41,7 +42,7 @@ SWIFT_ARCHS="arm64 x86_64" ./scripts/build-app.sh
 ## 2. 打包压缩 `.dmg` 与校验
 
 ```bash
-# 复用刚构建好的 dist/RouteGuard.app 打包 UDZO 压缩 DMG
+# 复用刚构建好的 dist/RouteFence.app 打包 UDZO 压缩 DMG
 ./scripts/build-dmg.sh --skip-build
 
 # 或一步完成构建 + 打包
@@ -50,14 +51,14 @@ SWIFT_ARCHS="arm64 x86_64" ./scripts/build-app.sh
 
 输出文件位于 `dist/`：
 
-- `dist/RouteGuard-<version>-<arch>.dmg`（含 `RouteGuard.app` 与 `/Applications` 快捷替身）
-- `dist/RouteGuard-<version>-<arch>.dmg.sha256`
+- `dist/RouteFence-<version>-<arch>.dmg`（含 `RouteFence.app` 与 `/Applications` 快捷替身）
+- `dist/RouteFence-<version>-<arch>.dmg.sha256`
 
 可使用以下命令校验完整性：
 
 ```bash
-hdiutil verify dist/RouteGuard-0.2.0-arm64.dmg
-(cd dist && shasum -a 256 -c RouteGuard-0.2.0-arm64.dmg.sha256)
+hdiutil verify dist/RouteFence-0.2.0-arm64.dmg
+(cd dist && shasum -a 256 -c RouteFence-0.2.0-arm64.dmg.sha256)
 ```
 
 ## 3. Developer ID 签名与 Apple 公证（可选）

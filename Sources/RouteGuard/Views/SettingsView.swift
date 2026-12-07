@@ -196,16 +196,17 @@ public struct SettingsView: View {
                 Text(mode.displayName)
                     .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6.5)
             .background(
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(isSelected ? Color.accentColor.opacity(0.16) : Color(nsColor: .controlBackgroundColor))
+                RoundedRectangle(cornerRadius: AppleDesignTokens.controlCornerRadius, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.15) : Color(nsColor: .textBackgroundColor).opacity(0.6))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 7)
-                    .strokeBorder(isSelected ? Color.accentColor : Color.secondary.opacity(0.25), lineWidth: 1)
+                RoundedRectangle(cornerRadius: AppleDesignTokens.controlCornerRadius, style: .continuous)
+                    .strokeBorder(isSelected ? Color.accentColor : AppleDesignTokens.hairlineBorder, lineWidth: isSelected ? 1 : 0.5)
             )
+            .appleHoverHighlight(cornerRadius: AppleDesignTokens.controlCornerRadius, hoverOpacity: isSelected ? 0 : 0.04)
             .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
         }
         .buttonStyle(.plain)
@@ -380,7 +381,16 @@ public struct SettingsView: View {
     // MARK: - 4. Built-in Guardian Management (R4 / R8)
 
     private var guardianSection: some View {
-        settingsCard(title: "围栏守护（内置断网守护）", subtitle: "非驻留架构，不安装 LaunchDaemon；随 RouteGuard.app 启停，Cmd+Q 退出时自动卸载全部覆盖路由") {
+        settingsCard(
+            title: "围栏守护（内置断网守护）",
+            subtitle: "非驻留架构，不安装 LaunchDaemon；随 RouteFence.app 启停，Cmd+Q 退出时自动卸载全部覆盖路由",
+            icon: RouteFenceIconView(
+                asset: .guardian,
+                fallbackSystemName: "lock.shield.fill",
+                size: 28,
+                tint: .accentColor
+            )
+        ) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 16) {
                     VStack(alignment: .leading, spacing: 3) {
@@ -599,33 +609,26 @@ public struct SettingsView: View {
                         .padding(10)
                 }
                 .frame(minHeight: 150, maxHeight: 240)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.2), lineWidth: 1))
+                .background(
+                    Color(nsColor: .textBackgroundColor).opacity(0.7),
+                    in: RoundedRectangle(cornerRadius: AppleDesignTokens.innerCornerRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: AppleDesignTokens.innerCornerRadius, style: .continuous)
+                        .strokeBorder(AppleDesignTokens.hairlineBorder, lineWidth: 0.5)
+                )
             }
         }
     }
 
-    // MARK: - Card Container Helper
+    // MARK: - Card Container Helper (Apple System Settings Card)
 
     private func settingsCard<Content: View>(
         title: String,
         subtitle: String,
+        icon: RouteFenceIconView? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                Text(subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            content()
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
+        AppleSettingsCard(title: title, subtitle: subtitle, icon: icon, content: content)
     }
 }

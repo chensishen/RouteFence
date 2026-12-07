@@ -24,7 +24,7 @@ APP_VERSION="${APP_VERSION:-0.2.0}"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 OUTPUT_DIR="${OUTPUT_DIR:-${REPO_ROOT}/dist}"
-APP_BUNDLE="${OUTPUT_DIR}/RouteGuard.app"
+APP_BUNDLE="${OUTPUT_DIR}/RouteFence.app"
 
 read -r -a ARCH_LIST <<< "${SWIFT_ARCHS}"
 if [[ ${#ARCH_LIST[@]} -gt 1 ]]; then
@@ -44,7 +44,7 @@ if [[ ! -d "${APP_BUNDLE}" ]]; then
     exit 1
 fi
 
-DMG_NAME="RouteGuard-${APP_VERSION}-${ARCH_LABEL}.dmg"
+DMG_NAME="RouteFence-${APP_VERSION}-${ARCH_LABEL}.dmg"
 DMG_PATH="${OUTPUT_DIR}/${DMG_NAME}"
 SHA_PATH="${DMG_PATH}.sha256"
 
@@ -52,7 +52,7 @@ STAGING_DIR="$(mktemp -d)"
 trap 'rm -rf "${STAGING_DIR}"' EXIT
 
 echo "==> Staging DMG contents"
-cp -R "${APP_BUNDLE}" "${STAGING_DIR}/RouteGuard.app"
+cp -R "${APP_BUNDLE}" "${STAGING_DIR}/RouteFence.app"
 ln -s /Applications "${STAGING_DIR}/Applications"
 
 rm -f "${DMG_PATH}" "${SHA_PATH}"

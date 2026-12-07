@@ -6,7 +6,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
 echo "============================================================"
-echo "  RouteFence (RouteGuard) — Swift Testing Suite"
+echo "  RouteFence — Swift Testing Suite (target: RouteGuard)"
 echo "============================================================"
 
 TMP_LOG="$(mktemp)"

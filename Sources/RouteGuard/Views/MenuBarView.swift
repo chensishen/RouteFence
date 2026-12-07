@@ -14,13 +14,17 @@ public struct MenuBarView: View {
         VStack(spacing: 0) {
             statusHeader
             Divider()
+                .opacity(0.6)
             coreTogglesSection
             Divider()
+                .opacity(0.6)
             fencedAppsSection
             Divider()
+                .opacity(0.6)
             footerActions
         }
-        .frame(width: 340)
+        .frame(width: 348)
+        .background(.ultraThinMaterial)
         .onAppear {
             coordinator.openMainWindowAction = {
                 openWindow(id: "main")
@@ -33,26 +37,46 @@ public struct MenuBarView: View {
     private var statusHeader: some View {
         let eval = coordinator.protectionEvaluation
         let activeColor = coordinator.isTransitionBlocking ? Color.purple : eval.statusLight.swiftUIColor
-        return HStack(spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(activeColor.opacity(0.2))
-                    .frame(width: 26, height: 26)
+        return HStack(spacing: 11) {
+            ZStack(alignment: .bottomTrailing) {
+                RouteFenceIconView(
+                    asset: .brand,
+                    fallbackSystemName: "shield.lefthalf.filled",
+                    size: 22,
+                    tint: activeColor
+                )
+                .frame(width: 32, height: 32)
+                .background(activeColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(activeColor.opacity(0.24), lineWidth: 0.5)
+                )
+
                 Circle()
                     .fill(activeColor)
-                    .frame(width: 11, height: 11)
+                    .frame(width: 9, height: 9)
+                    .shadow(color: activeColor.opacity(0.6), radius: 3)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5)
+                    )
+                    .offset(x: 2, y: 2)
             }
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 2.5) {
                 HStack(spacing: 6) {
                     Text("RouteFence 线路围栏")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .semibold))
                     Spacer()
                     Text(vpnTagText)
-                        .font(.system(size: 10, weight: .medium))
-                        .padding(.horizontal, 6)
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(vpnTagColor.opacity(0.15), in: Capsule())
+                        .background(vpnTagColor.opacity(0.14), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(vpnTagColor.opacity(0.24), lineWidth: 0.5)
+                        )
                         .foregroundStyle(vpnTagColor)
                 }
 
@@ -110,9 +134,9 @@ public struct MenuBarView: View {
             : coordinator.settings.wgOutboundName
         let followModeTag = coordinator.settings.autoFollowActiveNode ? "智能跟随" : "严格锁定"
 
-        return VStack(spacing: 8) {
+        return VStack(spacing: 7) {
             HStack {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 1.5) {
                     Text("围栏总开关")
                         .font(.system(size: 12.5, weight: .medium))
                     Text(coordinator.settings.masterEnabled ? "围栏防护已启用 · \(clientName)（\(followModeTag)）" : "已暂停围栏，所有应用恢复默认网络")
@@ -130,9 +154,19 @@ public struct MenuBarView: View {
                 .toggleStyle(.switch)
                 .controlSize(.small)
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7.5)
+            .background(
+                Color(nsColor: .controlBackgroundColor).opacity(0.75),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(AppleDesignTokens.hairlineBorder, lineWidth: 0.5)
+            )
 
             HStack {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 1.5) {
                     Text("专属线路（\(clientName) · \(outboundLabel)）")
                         .font(.system(size: 12.5, weight: .medium))
                         .lineLimit(1)
@@ -158,8 +192,18 @@ public struct MenuBarView: View {
                 .controlSize(.small)
                 .disabled(!coordinator.settings.masterEnabled)
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7.5)
+            .background(
+                Color(nsColor: .controlBackgroundColor).opacity(0.75),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(AppleDesignTokens.hairlineBorder, lineWidth: 0.5)
+            )
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 10)
     }
 
@@ -227,9 +271,11 @@ public struct MenuBarView: View {
                 HStack(spacing: 8) {
                     Text("↑ \(RouteFenceFormatters.bytes(today.upBytes))  ↓ \(RouteFenceFormatters.bytes(today.downBytes))")
                         .font(.system(size: 10, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
                     Text("· \(activeConns) 连接")
                         .font(.system(size: 10))
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
             }
@@ -247,9 +293,17 @@ public struct MenuBarView: View {
             .controlSize(.mini)
             .help(app.enabled ? "移出围栏" : "加入围栏")
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 5)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6.5)
+        .background(
+            Color(nsColor: .controlBackgroundColor).opacity(0.75),
+            in: RoundedRectangle(cornerRadius: AppleDesignTokens.controlCornerRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AppleDesignTokens.controlCornerRadius, style: .continuous)
+                .strokeBorder(AppleDesignTokens.hairlineBorder, lineWidth: 0.5)
+        )
+        .appleHoverHighlight(cornerRadius: AppleDesignTokens.controlCornerRadius, hoverOpacity: 0.04)
     }
 
     // MARK: - Footer
@@ -276,6 +330,7 @@ public struct MenuBarView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+        .background(.regularMaterial)
     }
 
     private func openMainWindow() {

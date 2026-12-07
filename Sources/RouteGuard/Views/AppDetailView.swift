@@ -64,13 +64,13 @@ public struct AppDetailView: View {
     // MARK: - Header
 
     private var headerCard: some View {
-        HStack(spacing: 12) {
-            AppIconView(bundlePath: app.bundlePath, size: 42)
+        HStack(spacing: 14) {
+            AppIconView(bundlePath: app.bundlePath, size: 48)
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 3.5) {
                 HStack(spacing: 8) {
                     Text(app.name)
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: 16.5, weight: .bold))
                     AppBadgePill(badge: badge)
                 }
 
@@ -81,13 +81,15 @@ public struct AppDetailView: View {
                 Text(app.bundlePath)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                     .textSelection(.enabled)
             }
 
             Spacer()
 
-            VStack(alignment: .trailing, spacing: 8) {
-                HStack(spacing: 6) {
+            VStack(alignment: .trailing, spacing: 9) {
+                HStack(spacing: 7) {
                     Text(app.enabled ? "已加入围栏" : "围栏外")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(app.enabled ? Color.primary : Color.secondary)
@@ -109,9 +111,7 @@ public struct AppDetailView: View {
                 .buttonStyle(.borderless)
             }
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
+        .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 16)
     }
 
     // MARK: - Current Outbound Summary
@@ -130,43 +130,31 @@ public struct AppDetailView: View {
         }()
 
         return HStack(spacing: 10) {
-            summaryMetricCard(
+            AppleMetricTile(
                 title: "当前目标出站",
                 value: expectedRoute,
-                accent: badge.badgeColor
+                accent: badge.badgeColor,
+                compact: true
             )
-            summaryMetricCard(
+            AppleMetricTile(
                 title: "实时活跃连接",
                 value: "\(appConnections.count) 条",
-                accent: .accentColor
+                accent: .accentColor,
+                compact: true
             )
-            summaryMetricCard(
+            AppleMetricTile(
                 title: "偏离连接",
                 value: "\(offRouteCount) 条",
-                accent: offRouteCount > 0 ? .red : .green
+                accent: offRouteCount > 0 ? .red : .green,
+                compact: true
             )
-            summaryMetricCard(
+            AppleMetricTile(
                 title: "\(detailRange.rawValue)总流量",
                 value: RouteFenceFormatters.bytes(metrics.summary.totalBytes),
-                accent: .primary
+                accent: .primary,
+                compact: true
             )
         }
-    }
-
-    private func summaryMetricCard(title: String, value: String, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                .foregroundStyle(accent)
-                .lineLimit(1)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.14), lineWidth: 1))
     }
 
     // MARK: - Live Connections Table
@@ -188,9 +176,8 @@ public struct AppDetailView: View {
                 Text("当前没有检测到该应用的活跃代理连接。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                    .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 14)
             } else {
                 VStack(spacing: 0) {
                     HStack {
@@ -198,16 +185,19 @@ public struct AppDetailView: View {
                         Text("协议").frame(width: 48, alignment: .leading)
                         Text("终端出站").frame(width: 120, alignment: .leading)
                         Text("命中规则").frame(width: 110, alignment: .leading)
-                        Text("上传 / 下载").frame(width: 135, alignment: .trailing)
+                        Text("上传 / 下载").frame(width: 145, alignment: .trailing)
                     }
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.primary.opacity(0.025))
 
                     Divider()
+                        .opacity(0.6)
 
-                    ForEach(appConnections.prefix(50)) { conn in
+                    let visibleConns = Array(appConnections.prefix(50))
+                    ForEach(Array(visibleConns.enumerated()), id: \.element.id) { index, conn in
                         HStack {
                             HStack(spacing: 4) {
                                 if conn.isOffRoute {
@@ -239,19 +229,24 @@ public struct AppDetailView: View {
 
                             Text("↑\(RouteFenceFormatters.bytes(conn.uploadBytes)) ↓\(RouteFenceFormatters.bytes(conn.downloadBytes))")
                                 .font(.system(size: 10.5, design: .monospaced))
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
-                                .frame(width: 135, alignment: .trailing)
+                                .frame(width: 145, alignment: .trailing)
                         }
                         .font(.system(size: 11.5))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6.5)
                         .background(conn.isOffRoute ? Color.red.opacity(0.08) : Color.clear)
 
-                        Divider()
+                        if index < visibleConns.count - 1 {
+                            Divider()
+                                .opacity(0.45)
+                                .padding(.leading, 12)
+                        }
                     }
                 }
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: AppleDesignTokens.cardCornerRadius, style: .continuous))
+                .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 0)
             }
         }
     }
@@ -274,19 +269,23 @@ public struct AppDetailView: View {
                 .frame(width: 210)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 16) {
                     Text("上传：\(RouteFenceFormatters.bytes(metrics.summary.upBytes))")
                         .font(.system(size: 11.5, design: .monospaced))
+                        .monospacedDigit()
                     Text("下载：\(RouteFenceFormatters.bytes(metrics.summary.downBytes))")
                         .font(.system(size: 11.5, design: .monospaced))
+                        .monospacedDigit()
                     let viaWG = metrics.summary.viaWGUp + metrics.summary.viaWGDown
                     Text("走专线占比：\(RouteFenceFormatters.percentage(viaWG, of: metrics.summary.totalBytes))")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .monospacedDigit()
                         .foregroundStyle(.green)
                     if metrics.summary.offRouteConn > 0 {
                         Text("历史偏离：\(metrics.summary.offRouteConn) 次")
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .monospacedDigit()
                             .foregroundStyle(.red)
                     }
                 }
@@ -301,15 +300,18 @@ public struct AppDetailView: View {
                                 y: .value("下载", Double(bucket.downBytes) / 1024.0)
                             )
                             .foregroundStyle(by: .value("方向", "下载"))
+                            .cornerRadius(4)
 
                             BarMark(
                                 x: .value("时间", RouteFenceFormatters.hourLabel(bucket.hourTimestamp)),
                                 y: .value("上传", Double(bucket.upBytes) / 1024.0)
                             )
                             .foregroundStyle(by: .value("方向", "上传"))
+                            .cornerRadius(4)
                         }
+                        .appleTrafficChartStyle()
                         .chartYAxisLabel("KiB")
-                        .frame(height: 160)
+                        .frame(height: 168)
                     }
                 } else {
                     if metrics.dailyBuckets.isEmpty {
@@ -321,21 +323,22 @@ public struct AppDetailView: View {
                                 y: .value("下载", Double(bucket.downBytes) / (1024.0 * 1024.0))
                             )
                             .foregroundStyle(by: .value("方向", "下载"))
+                            .cornerRadius(4)
 
                             BarMark(
                                 x: .value("日期", RouteFenceFormatters.shortDayLabel(bucket.day)),
                                 y: .value("上传", Double(bucket.upBytes) / (1024.0 * 1024.0))
                             )
                             .foregroundStyle(by: .value("方向", "上传"))
+                            .cornerRadius(4)
                         }
+                        .appleTrafficChartStyle()
                         .chartYAxisLabel("MiB")
-                        .frame(height: 160)
+                        .frame(height: 168)
                     }
                 }
             }
-            .padding(12)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
+            .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 14)
         }
     }
 
@@ -357,9 +360,8 @@ public struct AppDetailView: View {
                 Text("暂无目标主机统计记录。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                    .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 14)
             } else {
                 VStack(spacing: 0) {
                     HStack {
@@ -370,12 +372,14 @@ public struct AppDetailView: View {
                     }
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.primary.opacity(0.025))
 
                     Divider()
+                        .opacity(0.6)
 
-                    ForEach(metrics.topHosts) { host in
+                    ForEach(Array(metrics.topHosts.enumerated()), id: \.element.id) { index, host in
                         HStack {
                             Text(host.host)
                                 .font(.system(size: 11.5, design: .monospaced))
@@ -383,23 +387,32 @@ public struct AppDetailView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Text(RouteFenceFormatters.bytes(host.upBytes))
                                 .font(.system(size: 11, design: .monospaced))
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
                                 .frame(width: 90, alignment: .trailing)
                             Text(RouteFenceFormatters.bytes(host.downBytes))
                                 .font(.system(size: 11, design: .monospaced))
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
                                 .frame(width: 90, alignment: .trailing)
                             Text(RouteFenceFormatters.bytes(host.totalBytes))
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
                                 .frame(width: 95, alignment: .trailing)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        Divider()
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6.5)
+                        .appleHoverHighlight(cornerRadius: 0, hoverOpacity: 0.03)
+
+                        if index < metrics.topHosts.count - 1 {
+                            Divider()
+                                .opacity(0.45)
+                                .padding(.leading, 12)
+                        }
                     }
                 }
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: AppleDesignTokens.cardCornerRadius, style: .continuous))
+                .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 0)
             }
         }
     }
@@ -462,9 +475,7 @@ public struct AppDetailView: View {
                     .disabled(newExtraPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            .padding(12)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
+            .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 14)
         }
     }
 

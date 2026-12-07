@@ -72,9 +72,11 @@ struct RouteGuardApp: App {
     var body: some Scene {
         Window("RouteFence 线路围栏", id: "main") {
             MainWindowView(coordinator: coordinator)
-                .frame(minWidth: 860, minHeight: 560)
+                .frame(minWidth: 880, minHeight: 580)
         }
-        .defaultSize(width: 1020, height: 680)
+        .windowStyle(.titleBar)
+        .windowToolbarStyle(.unifiedCompact)
+        .defaultSize(width: 1060, height: 700)
 
         MenuBarExtra {
             MenuBarView(coordinator: coordinator)

@@ -93,8 +93,9 @@ public struct DiagnosticsView: View {
                 Label("清空告警", systemImage: "trash")
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 13)
+        .background(.bar)
     }
 
     // MARK: - Health Checklist (8 Core Checks)
@@ -236,7 +237,8 @@ public struct DiagnosticsView: View {
             Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .font(.system(size: 15))
                 .foregroundStyle(color)
-                .padding(.top, 1)
+                .frame(width: 24, height: 24)
+                .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
@@ -248,10 +250,12 @@ public struct DiagnosticsView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(color.opacity(0.25), lineWidth: 1))
+        .appleCard(
+            cornerRadius: AppleDesignTokens.cardCornerRadius,
+            padding: 12,
+            borderColor: color.opacity(0.24)
+        )
     }
 
     // MARK: - Egress IP Probe Card
@@ -264,30 +268,36 @@ public struct DiagnosticsView: View {
             HStack(spacing: 14) {
                 if let result = coordinator.lastProbeResult {
                     let isMatch = result.ip != nil && result.matchesExpected
+                    let statusColor = isMatch ? Color.green : Color.red
                     Image(systemName: isMatch ? "checkmark.seal.fill" : "xmark.octagon.fill")
-                        .font(.system(size: 26))
-                        .foregroundStyle(isMatch ? Color.green : Color.red)
+                        .font(.system(size: 24))
+                        .foregroundStyle(statusColor)
+                        .frame(width: 48, height: 48)
+                        .background(statusColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
                             Text("探测出口 IP：\(result.ip ?? "探测失败")")
                                 .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
 
                             Text(isMatch ? "符合预期" : "不符或失败")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
-                                .background((isMatch ? Color.green : Color.red).opacity(0.15), in: Capsule())
-                                .foregroundStyle(isMatch ? Color.green : Color.red)
+                                .background(statusColor.opacity(0.14), in: Capsule())
+                                .foregroundStyle(statusColor)
                         }
 
                         HStack(spacing: 14) {
                             Text("预期 IP：\(coordinator.settings.expectedEgressIP.isEmpty ? "未填写（仅探测）" : coordinator.settings.expectedEgressIP)")
                             Text("延迟：\(result.latencyMs) ms")
+                                .monospacedDigit()
                             if !result.endpoint.isEmpty {
                                 Text("端点：\(result.endpoint)")
                             }
                             Text("时间：\(RouteFenceFormatters.shortDateTime(result.checkedAt))")
+                                .monospacedDigit()
                         }
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
@@ -299,13 +309,22 @@ public struct DiagnosticsView: View {
                         }
                     }
                 } else {
-                    Image(systemName: "network.badge.shield.half.filled")
-                        .font(.system(size: 24))
-                        .foregroundStyle(.secondary)
+                    RouteFenceIconView(
+                        asset: .egressProbe,
+                        fallbackSystemName: "network.badge.shield.half.filled",
+                        size: 40,
+                        tint: .secondary
+                    )
+                    .frame(width: 52, height: 52)
+                    .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(AppleDesignTokens.hairlineBorder, lineWidth: 0.5)
+                    )
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text("尚未运行出口 IP 探针")
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.system(size: 13, weight: .semibold))
                         Text("EgressProbe 路径常驻 managed-apps 规则集，点击右上角「运行出口 IP 探针」即可验证当前专属代理线路的真实公网出口 IP。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
@@ -314,9 +333,7 @@ public struct DiagnosticsView: View {
 
                 Spacer()
             }
-            .padding(14)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
+            .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 15)
         }
     }
 
@@ -336,20 +353,18 @@ public struct DiagnosticsView: View {
             }
 
             if coordinator.bypassFindings.isEmpty {
-                HStack(spacing: 8) {
+                HStack(spacing: 9) {
                     Image(systemName: "checkmark.shield.fill")
                         .foregroundStyle(.green)
                     Text("未发现围栏内应用直接绑定物理网卡的疑似旁路外连。")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
-                .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
+                .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 13)
             } else {
                 VStack(spacing: 0) {
-                    ForEach(coordinator.bypassFindings) { finding in
+                    ForEach(Array(coordinator.bypassFindings.enumerated()), id: \.element.id) { index, finding in
                         HStack(spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.orange)
@@ -360,12 +375,13 @@ public struct DiagnosticsView: View {
                                         .font(.system(size: 12, weight: .semibold))
                                     Text("PID \(finding.pid) · \(finding.processName)")
                                         .font(.system(size: 11, design: .monospaced))
+                                        .monospacedDigit()
                                         .foregroundStyle(.secondary)
                                     Text(finding.protocolName)
                                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Color.orange.opacity(0.16), in: Capsule())
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color.orange.opacity(0.15), in: Capsule())
                                         .foregroundStyle(.orange)
                                 }
                                 Text("\(finding.localAddress)  →  \(finding.remoteAddress)")
@@ -378,17 +394,25 @@ public struct DiagnosticsView: View {
 
                             Text(RouteFenceFormatters.shortDateTime(finding.detectedAt))
                                 .font(.system(size: 10.5, design: .monospaced))
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color.orange.opacity(0.06))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(Color.orange.opacity(0.055))
 
-                        Divider()
+                        if index < coordinator.bypassFindings.count - 1 {
+                            Divider()
+                                .opacity(0.5)
+                        }
                     }
                 }
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.orange.opacity(0.3), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: AppleDesignTokens.cardCornerRadius, style: .continuous))
+                .appleCard(
+                    cornerRadius: AppleDesignTokens.cardCornerRadius,
+                    padding: 0,
+                    borderColor: Color.orange.opacity(0.28)
+                )
             }
         }
     }
@@ -404,19 +428,17 @@ public struct DiagnosticsView: View {
                 Text("暂无历史告警记录。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
+                    .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 13)
             } else {
                 LazyVStack(spacing: 0) {
-                    ForEach(coordinator.alerts) { alert in
+                    ForEach(Array(coordinator.alerts.enumerated()), id: \.element.id) { index, alert in
                         HStack(alignment: .top, spacing: 10) {
                             Text(alert.type.displayName)
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
-                                .background(alertColor(for: alert.type).opacity(0.16), in: Capsule())
+                                .background(alertColor(for: alert.type).opacity(0.15), in: Capsule())
                                 .foregroundStyle(alertColor(for: alert.type))
                                 .frame(width: 112, alignment: .leading)
 
@@ -427,17 +449,23 @@ public struct DiagnosticsView: View {
 
                             Text(RouteFenceFormatters.shortDateTime(alert.timestamp))
                                 .font(.system(size: 10.5, design: .monospaced))
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
                                 .frame(width: 115, alignment: .trailing)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .appleHoverHighlight(cornerRadius: 0, hoverOpacity: 0.03)
 
-                        Divider()
+                        if index < coordinator.alerts.count - 1 {
+                            Divider()
+                                .opacity(0.45)
+                                .padding(.leading, 14)
+                        }
                     }
                 }
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: AppleDesignTokens.cardCornerRadius, style: .continuous))
+                .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 0)
             }
         }
     }

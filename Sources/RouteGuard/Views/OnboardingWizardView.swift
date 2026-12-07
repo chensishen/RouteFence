@@ -42,7 +42,8 @@ public struct OnboardingWizardView: View {
             Divider()
             wizardFooter
         }
-        .frame(width: 660, height: 540)
+        .frame(width: 680, height: 560)
+        .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             apiURLInput = coordinator.settings.clashAPIURL
             wgOutboundInput = coordinator.settings.wgOutboundName
@@ -56,22 +57,36 @@ public struct OnboardingWizardView: View {
     // MARK: - Header & Stepper
 
     private var wizardHeader: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Image(systemName: "shield.lefthalf.filled")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                RouteFenceIconView(
+                    asset: .brand,
+                    fallbackSystemName: "shield.lefthalf.filled",
+                    size: 28,
+                    tint: Color.accentColor
+                )
+                .frame(width: 42, height: 42)
+                .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.20), lineWidth: 0.5)
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
                     Text("欢迎使用 RouteFence（线路围栏）")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: 16.5, weight: .bold))
                     Text("四步完成专属代理围栏线路配置")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Text("步骤 \(currentStep) / \(totalSteps)")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.primary.opacity(0.05), in: Capsule())
             }
 
             HStack(spacing: 8) {
@@ -81,7 +96,8 @@ public struct OnboardingWizardView: View {
                 stepIndicator(4, title: "围栏守护")
             }
         }
-        .padding(16)
+        .padding(18)
+        .background(.ultraThinMaterial)
     }
 
     private func stepIndicator(_ index: Int, title: String) -> some View {
@@ -96,11 +112,15 @@ public struct OnboardingWizardView: View {
                 .foregroundStyle(isActive ? Color.primary : Color.secondary)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.vertical, 5.5)
         .frame(maxWidth: .infinity)
         .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(isActive ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08))
+            RoundedRectangle(cornerRadius: AppleDesignTokens.controlCornerRadius, style: .continuous)
+                .fill(isActive ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AppleDesignTokens.controlCornerRadius, style: .continuous)
+                .strokeBorder(isActive ? Color.accentColor.opacity(0.28) : AppleDesignTokens.hairlineBorder, lineWidth: 0.5)
         )
     }
 
@@ -163,9 +183,16 @@ public struct OnboardingWizardView: View {
                                 }
                                 Spacer()
                             }
-                            .padding(10)
-                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(isSelected ? Color.accentColor : Color.secondary.opacity(0.2), lineWidth: 1))
+                            .padding(11)
+                            .background(
+                                Color(nsColor: .controlBackgroundColor),
+                                in: RoundedRectangle(cornerRadius: AppleDesignTokens.innerCornerRadius, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: AppleDesignTokens.innerCornerRadius, style: .continuous)
+                                    .strokeBorder(isSelected ? Color.accentColor : AppleDesignTokens.hairlineBorder, lineWidth: isSelected ? 1 : 0.5)
+                            )
+                            .appleHoverHighlight(cornerRadius: AppleDesignTokens.innerCornerRadius, hoverOpacity: isSelected ? 0 : 0.035)
                         }
                         .buttonStyle(.plain)
                     }
@@ -302,9 +329,8 @@ public struct OnboardingWizardView: View {
                     }
                 }
             }
-            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .appleCard(cornerRadius: AppleDesignTokens.innerCornerRadius, padding: 14)
         }
     }
 
@@ -312,23 +338,39 @@ public struct OnboardingWizardView: View {
 
     private var step4AuthorizeGuardian: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("第四步：启用内置围栏守护（可选，推荐）")
-                .font(.system(size: 15, weight: .semibold))
+            HStack(alignment: .top, spacing: 12) {
+                RouteFenceIconView(
+                    asset: .guardian,
+                    fallbackSystemName: "lock.shield.fill",
+                    size: 36,
+                    tint: .accentColor
+                )
+                .frame(width: 48, height: 48)
+                .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.20), lineWidth: 0.5)
+                )
 
-            Text("内置围栏守护（RouteGuardDaemon）仅在关闭 VPN、未启动 VPN 或置顶规则异常时接管拆分路由，对围栏内应用执行无感断网（窗口不卡顿、不冻结、不强退），围栏外应用与 Clash 正常本地联网。")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("第四步：启用内置围栏守护（可选，推荐）")
+                        .font(.system(size: 15, weight: .semibold))
 
-            VStack(alignment: .leading, spacing: 6) {
+                    Text("内置围栏守护（RouteGuardDaemon）仅在关闭 VPN、未启动 VPN 或置顶规则异常时接管拆分路由，对围栏内应用执行无感断网（窗口不卡顿、不冻结、不强退），围栏外应用与 Clash 正常本地联网。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 7) {
                 Label("无后台常驻 LaunchDaemon，随 RouteFence 主应用启停，Cmd+Q 自动卸载全部覆盖路由。", systemImage: "checkmark.shield")
                 Label("仅需一次管理员授权，之后可随时在「设置」中一键撤销并清理全部特权文件。", systemImage: "key")
                 Label("您也可以先跳过此步，基础分流、流量统计与出口探针无需任何管理员授权即可使用。", systemImage: "hand.thumbsup")
             }
             .font(.system(size: 12))
             .foregroundStyle(.secondary)
-            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .appleCard(cornerRadius: AppleDesignTokens.innerCornerRadius, padding: 14)
 
             HStack(spacing: 12) {
                 if coordinator.guardianInstallState == .installedUpToDate {

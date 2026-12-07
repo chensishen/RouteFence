@@ -81,8 +81,9 @@ public struct StatsView: View {
                 Label("一键清空统计", systemImage: "trash")
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 13)
+        .background(.bar)
     }
 
     // MARK: - Summary Cards
@@ -93,38 +94,18 @@ public struct StatsView: View {
         let wgPercent = RouteFenceFormatters.percentage(wgTotal, of: s.totalBytes)
 
         return HStack(spacing: 12) {
-            statCard(title: "总流量", value: RouteFenceFormatters.bytes(s.totalBytes), subtitle: "连接 \(s.connCount) 次", accent: .primary)
-            statCard(title: "上传", value: RouteFenceFormatters.bytes(s.upBytes), subtitle: "专线 ↑ \(RouteFenceFormatters.bytes(s.viaWGUp))", accent: .blue)
-            statCard(title: "下载", value: RouteFenceFormatters.bytes(s.downBytes), subtitle: "专线 ↓ \(RouteFenceFormatters.bytes(s.viaWGDown))", accent: .teal)
-            statCard(title: "走专线占比", value: wgPercent, subtitle: RouteFenceFormatters.bytes(wgTotal), accent: .green)
-            statCard(title: "偏离连接数", value: "\(s.offRouteConn)", subtitle: s.offRouteConn == 0 ? "全部合规" : "请前往验证页排查", accent: s.offRouteConn == 0 ? .green : .red)
+            AppleMetricTile(title: "总流量", value: RouteFenceFormatters.bytes(s.totalBytes), subtitle: "连接 \(s.connCount) 次", accent: .primary)
+            AppleMetricTile(title: "上传", value: RouteFenceFormatters.bytes(s.upBytes), subtitle: "专线 ↑ \(RouteFenceFormatters.bytes(s.viaWGUp))", accent: .blue)
+            AppleMetricTile(title: "下载", value: RouteFenceFormatters.bytes(s.downBytes), subtitle: "专线 ↓ \(RouteFenceFormatters.bytes(s.viaWGDown))", accent: .teal)
+            AppleMetricTile(title: "走专线占比", value: wgPercent, subtitle: RouteFenceFormatters.bytes(wgTotal), accent: .green)
+            AppleMetricTile(title: "偏离连接数", value: "\(s.offRouteConn)", subtitle: s.offRouteConn == 0 ? "全部合规" : "请前往验证页排查", accent: s.offRouteConn == 0 ? .green : .red)
         }
-    }
-
-    private func statCard(title: String, value: String, subtitle: String, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(size: 18, weight: .bold, design: .monospaced))
-                .foregroundStyle(accent)
-                .lineLimit(1)
-            Text(subtitle)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
     }
 
     // MARK: - Trend Chart
 
     private var trendChartCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("全应用流量趋势（\(coordinator.selectedStatsRange.rawValue)）")
                     .font(.system(size: 13.5, weight: .semibold))
@@ -144,15 +125,18 @@ public struct StatsView: View {
                             y: .value("下载", Double(bucket.downBytes) / 1024.0)
                         )
                         .foregroundStyle(by: .value("方向", "下载"))
+                        .cornerRadius(4)
 
                         BarMark(
                             x: .value("小时", RouteFenceFormatters.hourLabel(bucket.hourTimestamp)),
                             y: .value("上传", Double(bucket.upBytes) / 1024.0)
                         )
                         .foregroundStyle(by: .value("方向", "上传"))
+                        .cornerRadius(4)
                     }
+                    .appleTrafficChartStyle()
                     .chartYAxisLabel("KiB")
-                    .frame(height: 210)
+                    .frame(height: 220)
                 }
             } else {
                 if coordinator.statsDailyBuckets.isEmpty {
@@ -164,21 +148,22 @@ public struct StatsView: View {
                             y: .value("下载", Double(bucket.downBytes) / (1024.0 * 1024.0))
                         )
                         .foregroundStyle(by: .value("方向", "下载"))
+                        .cornerRadius(4)
 
                         BarMark(
                             x: .value("日期", RouteFenceFormatters.shortDayLabel(bucket.day)),
                             y: .value("上传", Double(bucket.upBytes) / (1024.0 * 1024.0))
                         )
                         .foregroundStyle(by: .value("方向", "上传"))
+                        .cornerRadius(4)
                     }
+                    .appleTrafficChartStyle()
                     .chartYAxisLabel("MiB")
-                    .frame(height: 210)
+                    .frame(height: 220)
                 }
             }
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
+        .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 16)
     }
 
     private var emptyChartView: some View {
@@ -211,9 +196,8 @@ public struct StatsView: View {
                 Text("尚未添加任何应用。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                    .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 14)
             } else {
                 VStack(spacing: 0) {
                     HStack {
@@ -227,12 +211,14 @@ public struct StatsView: View {
                     }
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(Color.primary.opacity(0.025))
 
                     Divider()
+                        .opacity(0.6)
 
-                    ForEach(sortedApps) { app in
+                    ForEach(Array(sortedApps.enumerated()), id: \.element.id) { index, app in
                         let summary = coordinator.perAppStatsSummaries[app.id] ?? TrafficSummary(appID: app.id)
                         let wgTotal = summary.viaWGUp + summary.viaWGDown
                         HStack {
@@ -249,36 +235,46 @@ public struct StatsView: View {
 
                             Text(RouteFenceFormatters.bytes(summary.upBytes))
                                 .font(.system(size: 11, design: .monospaced))
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
                                 .frame(width: 85, alignment: .trailing)
 
                             Text(RouteFenceFormatters.bytes(summary.downBytes))
                                 .font(.system(size: 11, design: .monospaced))
+                                .monospacedDigit()
                                 .foregroundStyle(.secondary)
                                 .frame(width: 85, alignment: .trailing)
 
                             Text(RouteFenceFormatters.bytes(summary.totalBytes))
                                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
                                 .frame(width: 90, alignment: .trailing)
 
                             Text(RouteFenceFormatters.percentage(wgTotal, of: summary.totalBytes))
                                 .font(.system(size: 11, design: .monospaced))
+                                .monospacedDigit()
                                 .foregroundStyle(.green)
                                 .frame(width: 72, alignment: .trailing)
 
                             Text("\(summary.offRouteConn)")
                                 .font(.system(size: 11, weight: summary.offRouteConn > 0 ? .bold : .regular, design: .monospaced))
+                                .monospacedDigit()
                                 .foregroundStyle(summary.offRouteConn > 0 ? Color.red : Color.secondary)
                                 .frame(width: 55, alignment: .trailing)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .appleHoverHighlight(cornerRadius: 0, hoverOpacity: 0.03)
 
-                        Divider()
+                        if index < sortedApps.count - 1 {
+                            Divider()
+                                .opacity(0.45)
+                                .padding(.leading, 14)
+                        }
                     }
                 }
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: AppleDesignTokens.cardCornerRadius, style: .continuous))
+                .appleCard(cornerRadius: AppleDesignTokens.cardCornerRadius, padding: 0)
             }
         }
     }

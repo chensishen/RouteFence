@@ -145,7 +145,7 @@ public struct AppBadgePill: View {
         .background(badge.badgeColor.opacity(0.14), in: Capsule())
         .overlay(
             Capsule()
-                .strokeBorder(badge.badgeColor.opacity(0.28), lineWidth: 0.75)
+                .strokeBorder(badge.badgeColor.opacity(0.24), lineWidth: 0.5)
         )
     }
 }
@@ -178,7 +178,8 @@ public struct AppIconView: View {
             .interpolation(.high)
             .aspectRatio(contentMode: .fit)
             .frame(width: size, height: size)
-            .clipShape(RoundedRectangle(cornerRadius: size * 0.2, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+            .shadow(color: .black.opacity(0.12), radius: 2, x: 0, y: 1)
     }
 }
 
@@ -256,10 +257,13 @@ public struct WireGuardOutboundPickerSection: View {
                         .padding(6)
                     }
                     .frame(minHeight: 120, maxHeight: 210)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                    .background(
+                        Color(nsColor: .textBackgroundColor).opacity(0.55),
+                        in: RoundedRectangle(cornerRadius: AppleDesignTokens.innerCornerRadius, style: .continuous)
+                    )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .strokeBorder(Color.secondary.opacity(0.2), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: AppleDesignTokens.innerCornerRadius, style: .continuous)
+                            .strokeBorder(AppleDesignTokens.hairlineBorder, lineWidth: 0.5)
                     )
                 }
             }
@@ -354,16 +358,17 @@ public struct WireGuardOutboundPickerSection: View {
                         .foregroundStyle(Color.accentColor)
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 9)
             .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 6)
+                RoundedRectangle(cornerRadius: AppleDesignTokens.controlCornerRadius, style: .continuous)
                     .fill(
                         isSelected && isValid
-                            ? Color.accentColor.opacity(0.12)
+                            ? Color.accentColor.opacity(0.14)
                             : (isValid ? Color.clear : Color.red.opacity(0.06))
                     )
             )
+            .appleHoverHighlight(cornerRadius: AppleDesignTokens.controlCornerRadius, hoverOpacity: isSelected ? 0 : 0.04)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

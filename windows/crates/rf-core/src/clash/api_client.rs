@@ -767,7 +767,7 @@ impl ClashTransport for NamedPipeTransport {
             return Err(unix_socket_unsupported_error());
         }
         let host_header = host_of(endpoint).unwrap_or("localhost");
-        let message = build_http_request(secret, request, &host_header, "RouteFence");
+        let message = build_http_request(secret, request, host_header, "RouteFence");
         let name = self
             .pipe
             .as_str()

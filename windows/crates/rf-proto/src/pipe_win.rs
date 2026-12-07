@@ -411,7 +411,7 @@ fn handle_connection(pipe: HANDLE, authorized_sid: &str, handler: &RequestHandle
         Ok(mut guard) => {
             let callable: &mut Box<
                 dyn FnMut(GuardianIPCRequest) -> GuardianIPCResponse + Send,
-            > = &mut *guard;
+            > = &mut guard;
             callable(request)
         }
         Err(_) => return,
@@ -621,7 +621,7 @@ fn write_frame(pipe: HANDLE, frame: &[u8]) -> Result<(), PipeError> {
     while offset < frame.len() {
         let mut written = 0u32;
         let ok = unsafe { WriteFile(pipe, Some(&frame[offset..]), Some(&mut written), None) };
-        if !ok.is_ok() {
+        if ok.is_err() {
             return Err(PipeError::Io(io::Error::last_os_error()));
         }
         if written == 0 {

@@ -1,6 +1,7 @@
 //! 移植自 `Tests/RouteGuardTests/WatchdogLineHealthTests.swift` 中的
 //! `coreProcessMonitorClassification`，以及看门狗测试里对内核进程的构造方式。
 
+#[allow(unused_imports)]
 use rf_core::watchdog::core_process_monitor::{
     ClashCoreClientKind, CoreProcessInfo, CoreProcessMonitor, CoreProcessSource,
     CoreProcessSourceError, SystemCoreProcessSource,

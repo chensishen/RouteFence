@@ -5,6 +5,7 @@
 use std::sync::Mutex;
 
 use rf_core::models::ManagedApp;
+#[allow(unused_imports)]
 use rf_core::watchdog::process_controller::{
     ProcessController, ProcessQueryError, ProcessSnapshotSource, RunningProcessInfo,
     SystemProcessSnapshotSource,

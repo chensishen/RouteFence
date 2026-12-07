@@ -1,6 +1,7 @@
 //! TUN 网卡判定的纯逻辑测试。对应 Swift `BypassInspectorScanTests` 中的
 //! `activeTUNLocalIPsExcludesGuardianSelf`，并覆盖 Windows 版新增的按网卡类型判定。
 
+#[allow(unused_imports)]
 use rf_core::verification::tun_inspector::{
     AdapterType, NetworkAdapter, SystemTunProbe, TUNInterfaceInfo, TUNInterfaceInspector, TunProbeError,
 };

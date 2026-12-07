@@ -105,7 +105,7 @@ fn write_all(pipe: HANDLE, data: &[u8]) -> Result<(), PipeError> {
     while offset < data.len() {
         let mut written = 0u32;
         let ok = unsafe { WriteFile(pipe, Some(&data[offset..]), Some(&mut written), None) };
-        if !ok.is_ok() {
+        if ok.is_err() {
             return Err(PipeError::Io(io::Error::last_os_error()));
         }
         if written == 0 {
@@ -144,8 +144,10 @@ fn read_with_timeout(
     buffer: &mut [u8],
     timeout: Duration,
 ) -> Result<usize, PipeError> {
-    let mut overlapped = OVERLAPPED::default();
-    overlapped.hEvent = unsafe { CreateEventW(None, true, false, PCWSTR::null())? };
+    let mut overlapped = OVERLAPPED {
+        hEvent: unsafe { CreateEventW(None, true, false, PCWSTR::null())? },
+        ..Default::default()
+    };
     let mut read = 0u32;
     let completed =
         unsafe { ReadFile(pipe, Some(buffer), Some(&mut read), Some(&mut overlapped)).is_ok() };

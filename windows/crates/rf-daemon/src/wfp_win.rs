@@ -49,7 +49,7 @@ const SUBLAYER_KEY: GUID = GUID::from_u128(0x3f2e1d0c_9b8a_4765_8432_10fedcba987
 
 /// `RPC_C_AUTHN_WINNT`。`FwpmEngineOpen0` 的认证服务参数。
 const RPC_C_AUTHN_WINNT: u32 = 10;
-/// `RPC_C_AUTHN_LEVEL_PKT_PRIVACY` 未用到；本地会话使用 WINNT 认证即可。
+// `RPC_C_AUTHN_LEVEL_PKT_PRIVACY` 未用到；本地会话使用 WINNT 认证即可。
 
 fn layer_guid(layer: FilterLayer) -> GUID {
     match layer {
@@ -255,6 +255,11 @@ impl WfpBackend {
 }
 
 /// 一条过滤器的条件值后备存储，保证在 `FwpmFilterAdd0` 调用期间指针有效。
+///
+/// 这里必须用 `Vec<Box<T>>` 而不是 `Vec<T>`：各条件里保存的是指向这些结构体的裸指针，
+/// `Vec<T>` 在后续 push 触发扩容时会把已取址的元素搬走，导致先前写入的指针悬空；
+/// 装箱后 `Box` 的地址在其生命周期内稳定。
+#[allow(clippy::vec_box)]
 #[derive(Default)]
 struct ConditionKeepalive {
     blobs: Vec<Box<FWP_BYTE_BLOB>>,
@@ -356,10 +361,12 @@ fn add_filter(engine: HANDLE, spec: &FilterSpec) -> Result<u64, String> {
 
 /// 枚举并删除本 Provider 下的全部过滤器。
 fn cleanup_provider_filters(engine: HANDLE) -> Result<(), String> {
-    let mut template: FWPM_FILTER_ENUM_TEMPLATE0 = FWPM_FILTER_ENUM_TEMPLATE0::default();
-    template.providerKey = &PROVIDER_KEY as *const _ as *mut GUID;
-    template.enumType = FWP_FILTER_ENUM_FULLY_CONTAINED;
-    template.actionMask = FWP_ACTION_FLAG_TERMINATING | FWP_ACTION_FLAG_NON_TERMINATING;
+    let template: FWPM_FILTER_ENUM_TEMPLATE0 = FWPM_FILTER_ENUM_TEMPLATE0 {
+        providerKey: &PROVIDER_KEY as *const _ as *mut GUID,
+        enumType: FWP_FILTER_ENUM_FULLY_CONTAINED,
+        actionMask: FWP_ACTION_FLAG_TERMINATING | FWP_ACTION_FLAG_NON_TERMINATING,
+        ..Default::default()
+    };
 
     let mut enum_handle = HANDLE::default();
     let code = unsafe { FwpmFilterCreateEnumHandle0(engine, Some(&template), &mut enum_handle) };

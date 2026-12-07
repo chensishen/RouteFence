@@ -74,7 +74,7 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属代�
 - 个人自用：不沙盒、不上架 App Store、不做账号体系。
 - 不自研 VPN 隧道协议，不替代 Clash 的常规节点管理。
 - 不做单应用多线路切换或按域名差异化分流（所有围栏内应用统一绑定同一条指定线路）。
-- 不支持 iOS、Windows、Android。
+- 不支持 iOS、Android。Windows 版以独立的 Rust 原生移植形式提供（源码见 `windows/`，构建方式、功能范围与已知限制见根 `README.md` 的「Windows 版本」一节），不属于本 macOS 应用的交付范围，也不共享其代码。
 - 暂不引入 Apple NetworkExtension（M4 按需评估，见第 16 节）。
 
 ---

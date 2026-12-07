@@ -143,7 +143,12 @@ fn last_error() -> WIN32_ERROR {
 }
 
 /// 请求处理函数：收到通过鉴权且格式合法的请求后同步调用。
-pub type RequestHandler = Arc<Mutex<dyn FnMut(GuardianIPCRequest) -> GuardianIPCResponse + Send>>;
+///
+/// 用 `Box<dyn FnMut>` 包一层而不是裸 `dyn FnMut`：`Arc<Mutex<Box<dyn FnMut>>>` 可以从任意
+/// 闭包构造（`Box<Closure>` 能 unsize 成 `Box<dyn FnMut>`），而 `Arc<Mutex<dyn FnMut>>` 无法
+/// 在 crate 外构造。
+pub type RequestHandler =
+    Arc<Mutex<Box<dyn FnMut(GuardianIPCRequest) -> GuardianIPCResponse + Send>>>;
 
 /// 命名管道服务端。停止时 (`Drop` 或 [`NamedPipeServer::stop`]) 关闭全部实例。
 pub struct NamedPipeServer {
@@ -403,7 +408,12 @@ fn handle_connection(pipe: HANDLE, authorized_sid: &str, handler: &RequestHandle
 
     // 3. 处理并写回响应。
     let response = match handler.lock() {
-        Ok(mut guard) => guard(request),
+        Ok(mut guard) => {
+            let callable: &mut Box<
+                dyn FnMut(GuardianIPCRequest) -> GuardianIPCResponse + Send,
+            > = &mut *guard;
+            callable(request)
+        }
         Err(_) => return,
     };
     if let Ok(encoded) = frame::encode_response(&response) {

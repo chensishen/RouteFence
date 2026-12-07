@@ -47,10 +47,22 @@ dependencies = [
 [[package]]
 name = "rf-daemon"
 version = "0.2.0"
+dependencies = [
+ "rf-core",
+ "rf-proto",
+ "serde",
+ "serde_json",
+ "windows",
+]
 
 [[package]]
 name = "rf-probe"
 version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows",
+]
 
 [[package]]
 name = "rf-proto"

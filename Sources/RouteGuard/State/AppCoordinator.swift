@@ -131,6 +131,8 @@ public final class AppCoordinator: ObservableObject {
     private var lastHealthPublishAt: Date = .distantPast
     private var lastSecretRefreshAttemptAt: Date = .distantPast
     private var guardianSyncTask: Task<Void, Never>?
+    private var consecutiveGuardianIPCFailures: Int = 0
+    private var lastSurfacedGuardianErrorMessage: String?
     private var noticeDismissTask: Task<Void, Never>?
     private var notificationAuthRequested: Bool = false
     private var isAutoHealing: Bool = false
@@ -225,7 +227,10 @@ public final class AppCoordinator: ObservableObject {
 
         // 6. 如已安装守护二进制，立即作为主应用子进程拉起（R4 / R5）
         if guardianInstaller.isInstalled() {
-            _ = try? guardianInstaller.startDaemonIfInstalled()
+            let wasRunning = guardianInstaller.runningChildPID() != nil
+            if (try? guardianInstaller.startDaemonIfInstalled()) != nil, !wasRunning {
+                await waitForGuardianDaemonSocket(timeoutSeconds: 2.0)
+            }
         }
 
         // 7. 启动 WatchdogService（500ms 同步，R5 重启自动恢复武装）
@@ -271,7 +276,9 @@ public final class AppCoordinator: ObservableObject {
         await restartTrafficCollector()
 
         if guardianInstaller.isInstalled() && guardianInstaller.runningChildPID() == nil {
-            _ = try? guardianInstaller.startDaemonIfInstalled()
+            if (try? guardianInstaller.startDaemonIfInstalled()) != nil {
+                await waitForGuardianDaemonSocket(timeoutSeconds: 2.0)
+            }
         }
 
         _ = await watchdog.pollOnce(forceDelayProbe: false)
@@ -1119,6 +1126,8 @@ public final class AppCoordinator: ObservableObject {
 
             let ruleSets = buildCurrentRuleSets()
 
+            var repairSucceeded = true
+
             do {
                 switch settings.accessMode {
                 case .flClashController:
@@ -1152,6 +1161,7 @@ public final class AppCoordinator: ObservableObject {
                         allowLAN: settings.allowLAN,
                         client: client
                     )
+                    repairSucceeded = result.ruleValidation.isValid
                     if result.ruleValidation.isValid {
                         recordValidOutboundIfSafe(outbound, for: .vergeController)
                         await persistSettingsSilently()
@@ -1183,7 +1193,7 @@ public final class AppCoordinator: ObservableObject {
                     restartCollectorOnRecover: !isSwitchingClient
                 )
                 recomputeProtectionEvaluation()
-                return true
+                return repairSucceeded
             } catch {
                 await watchdog.endConfigReload()
                 await trafficCollector?.endReloadSuppression()
@@ -1384,7 +1394,9 @@ public final class AppCoordinator: ObservableObject {
                 try await installer.revokeAuthorization(ipcClient: ipcClient)
             }.value
 
+            consecutiveGuardianIPCFailures = 0
             guardianStatus = nil
+            surfaceGuardianLastErrorIfNeeded()
             refreshGuardianInstallState()
             recomputeProtectionEvaluation()
             showNotice("已撤销内置围栏守护授权并清理全部特权文件")
@@ -1453,13 +1465,17 @@ public final class AppCoordinator: ObservableObject {
     public func syncGuardianNow(forceFlushDNS: Bool = false) async -> Bool {
         refreshGuardianInstallState()
         guard guardianInstaller.isInstalled() else {
+            consecutiveGuardianIPCFailures = 0
             guardianStatus = nil
+            surfaceGuardianLastErrorIfNeeded()
             recomputeProtectionEvaluation()
             return false
         }
 
         if guardianInstaller.runningChildPID() == nil {
-            _ = try? guardianInstaller.startDaemonIfInstalled()
+            if (try? guardianInstaller.startDaemonIfInstalled()) != nil {
+                await waitForGuardianDaemonSocket(timeoutSeconds: 2.0)
+            }
         }
 
         let effectiveMaster = settings.masterEnabled && settings.onCoreDown == .blockNetwork
@@ -1483,7 +1499,8 @@ public final class AppCoordinator: ObservableObject {
         )
 
         do {
-            let status = try await guardianIPCClient.syncConfig(config)
+            let status = try await syncGuardianConfigWithRetry(config)
+            consecutiveGuardianIPCFailures = 0
             guardianStatus = status
             lastSyncedGuardianVPNHealthy = rawVPNHealthy
             lastSyncedGuardianRulesValid = health.rulesValid
@@ -1495,12 +1512,67 @@ public final class AppCoordinator: ObservableObject {
                     guardianStatus = flushedStatus
                 }
             }
+            surfaceGuardianLastErrorIfNeeded()
             recomputeProtectionEvaluation()
             return true
         } catch {
+            consecutiveGuardianIPCFailures += 1
             guardianStatus = nil
+            surfaceGuardianLastErrorIfNeeded()
             recomputeProtectionEvaluation()
             return false
+        }
+    }
+
+    private func syncGuardianConfigWithRetry(_ config: GuardianConfig) async throws -> GuardianStatus {
+        do {
+            return try await guardianIPCClient.syncConfig(config)
+        } catch {
+            if guardianInstaller.runningChildPID() == nil {
+                if (try? guardianInstaller.startDaemonIfInstalled()) != nil {
+                    await waitForGuardianDaemonSocket(timeoutSeconds: 1.5)
+                }
+            } else {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            return try await guardianIPCClient.syncConfig(config)
+        }
+    }
+
+    private func waitForGuardianDaemonSocket(timeoutSeconds: TimeInterval) async {
+        let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
+        while !FileManager.default.fileExists(atPath: RouteGuardPaths.daemonSocketPath) {
+            if Date() >= deadline || Task.isCancelled {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+        }
+    }
+
+    private func surfaceGuardianLastErrorIfNeeded() {
+        let effectiveMaster = settings.masterEnabled && settings.onCoreDown == .blockNetwork
+        let protectionNeedsGuardian = effectiveMaster && (
+            isTransitionBlocking
+                || !health.isVPNActive
+                || !health.isRuleMode
+                || !health.rulesValid
+                || !health.outboundSafety.isValid
+                || liveVPN.lineDownBlocked
+                || isSmartNodeUnsafeSelection
+        )
+        let daemonError = guardianStatus?.lastError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if protectionNeedsGuardian, !daemonError.isEmpty, guardianStatus?.state != .blocking {
+            let formatted = "内置断网守护异常：\(daemonError)"
+            let currentIsEmpty = lastErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+            if currentIsEmpty || lastErrorMessage == lastSurfacedGuardianErrorMessage {
+                if lastErrorMessage != formatted {
+                    lastErrorMessage = formatted
+                }
+                lastSurfacedGuardianErrorMessage = formatted
+            }
+        } else if let surfaced = lastSurfacedGuardianErrorMessage, lastErrorMessage == surfaced {
+            lastErrorMessage = nil
+            lastSurfacedGuardianErrorMessage = nil
         }
     }
 
@@ -1511,16 +1583,27 @@ public final class AppCoordinator: ObservableObject {
                 guard let self else { return }
                 if self.guardianInstaller.isInstalled() {
                     if let status = try? await self.guardianIPCClient.fetchStatus() {
+                        self.consecutiveGuardianIPCFailures = 0
                         if !Self.guardianStatusEquivalentIgnoringTimestamp(self.guardianStatus, status) {
                             self.guardianStatus = status
+                            self.surfaceGuardianLastErrorIfNeeded()
                             self.recomputeProtectionEvaluation()
+                        } else {
+                            self.surfaceGuardianLastErrorIfNeeded()
                         }
                     } else {
-                        _ = await self.syncGuardianNow(forceFlushDNS: false)
+                        self.consecutiveGuardianIPCFailures += 1
+                        if self.consecutiveGuardianIPCFailures >= 2
+                            || self.guardianStatus == nil
+                            || self.guardianInstaller.runningChildPID() == nil {
+                            _ = await self.syncGuardianNow(forceFlushDNS: false)
+                        }
                     }
                 } else {
+                    self.consecutiveGuardianIPCFailures = 0
                     if self.guardianStatus != nil {
                         self.guardianStatus = nil
+                        self.surfaceGuardianLastErrorIfNeeded()
                         self.recomputeProtectionEvaluation()
                     }
                 }
@@ -2162,6 +2245,7 @@ public final class AppCoordinator: ObservableObject {
     // MARK: - Protection Badges & Evaluation
 
     public func recomputeProtectionEvaluation() {
+        surfaceGuardianLastErrorIfNeeded()
         let hasAnyAnomaly = !offRouteAppIDs.isEmpty || !bypassFindings.isEmpty
         var next = ProtectionEvaluator.evaluate(
             settings: settings,

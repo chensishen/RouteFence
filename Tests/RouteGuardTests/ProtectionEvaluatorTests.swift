@@ -401,4 +401,71 @@ struct ProtectionEvaluatorTests {
         #expect(withoutGuardian.statusLight != .green)
         #expect(ProtectionEvaluator.appBadge(for: app, protectionState: withoutGuardian.state, settings: settings) == .lineAnomaly)
     }
+
+    @Test("W8C: guardianNotBlockingReason distinguishes nil IPC, daemon lastError, paused/yielded states, and disconnectOnly")
+    func guardianNotBlockingReasonPrecision() {
+        let missingRulesHealth = makeHealthyStatus(
+            mode: "rule",
+            rulesValid: false,
+            ruleValidationIssues: ["缺少置顶专线规则：RULE-SET,managed-apps,AWS-Stockholm-Reality"]
+        )
+
+        // 1. guardianStatus == nil -> 未授权或 IPC 不可达
+        let nilEval = ProtectionEvaluator.evaluate(
+            settings: makeSettings(onCoreDown: .blockNetwork),
+            health: missingRulesHealth,
+            guardianStatus: nil
+        )
+        if case .vpnActiveRulesInvalid(let reasons, let blocking) = nilEval.state {
+            #expect(!blocking)
+            #expect(reasons.contains { $0.contains("内置断网守护未授权或 IPC 不可达") })
+            #expect(nilEval.detail.contains("未授权或 IPC 不可达"))
+        } else {
+            Issue.record("Expected .vpnActiveRulesInvalid when guardianStatus is nil, got \(nilEval.state)")
+        }
+
+        // 2. guardianStatus with state: .paused & lastError -> surfaces exact lastError in detail / reasons
+        let daemonError = "Failed to install override routes"
+        let errorEval = ProtectionEvaluator.evaluate(
+            settings: makeSettings(onCoreDown: .blockNetwork),
+            health: missingRulesHealth,
+            guardianStatus: GuardianStatus(state: .paused, lastError: daemonError)
+        )
+        if case .vpnActiveRulesInvalid(let reasons, let blocking) = errorEval.state {
+            #expect(!blocking)
+            #expect(reasons.contains { $0.contains(daemonError) })
+            #expect(errorEval.detail.contains(daemonError))
+        } else {
+            Issue.record("Expected .vpnActiveRulesInvalid when guardian has lastError, got \(errorEval.state)")
+        }
+
+        // 3. onCoreDown == .disconnectOnly -> mentions 仅断开连接
+        let disconnectEval = ProtectionEvaluator.evaluate(
+            settings: makeSettings(onCoreDown: .disconnectOnly),
+            health: missingRulesHealth,
+            guardianStatus: makeBlockingGuardian()
+        )
+        if case .vpnActiveRulesInvalid(let reasons, let blocking) = disconnectEval.state {
+            #expect(!blocking)
+            #expect(reasons.contains { $0.contains("仅断开连接") })
+            #expect(disconnectEval.detail.contains("仅断开连接"))
+        } else {
+            Issue.record("Expected .vpnActiveRulesInvalid for disconnectOnly, got \(disconnectEval.state)")
+        }
+
+        // 4. paused / yieldedToVPN without error -> precise state descriptions
+        let pausedEval = ProtectionEvaluator.evaluate(
+            settings: makeSettings(onCoreDown: .blockNetwork),
+            health: missingRulesHealth,
+            guardianStatus: GuardianStatus(state: .paused)
+        )
+        #expect(pausedEval.detail.contains("内置断网守护处于暂停状态"))
+
+        let yieldedEval = ProtectionEvaluator.evaluate(
+            settings: makeSettings(onCoreDown: .blockNetwork),
+            health: missingRulesHealth,
+            guardianStatus: GuardianStatus(state: .yieldedToVPN)
+        )
+        #expect(yieldedEval.detail.contains("内置断网守护尚未切入阻断状态"))
+    }
 }

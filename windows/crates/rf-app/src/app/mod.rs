@@ -1,6 +1,9 @@
 //! 应用状态与业务编排（移植自 macOS 版 `AppCoordinator`）。
 
+mod coordinator;
 mod protection;
+mod state;
+mod wizard;
 #[cfg(test)]
 mod protection_tests;
 
@@ -9,3 +12,6 @@ pub use protection::{
     summary_headline, status_light_name, status_light_rgb, AlertSeverity, ProtectionEvaluation,
     ProtectionInputs, ProtectionState,
 };
+
+pub use state::{AppDetailMetrics, AppState, Banner, BannerTone, MainTab};
+pub use wizard::{WizardAdvanceError, WizardState, WizardStep};

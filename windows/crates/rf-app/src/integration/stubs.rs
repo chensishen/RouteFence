@@ -1,7 +1,7 @@
-//! 集成层的桩实现：后端尚未合并时让 `rf-app` 可以独立编译与测试。
+//! 集成层的桩实现：仅保留给界面单元测试构造空后端使用（[`backends`]）。
 //!
-//! 每个方法都返回 [`IntegrationError::NotIntegrated`]，不做任何实际工作。
-//! 合并后端时把本文件的类型替换为真实实现（或在 [`backends`] 中接入）。
+//! 生产入口 `main.rs` 使用真实后端 [`super::real_backends`]，不再引用本文件。
+//! 桩方法返回空值或 [`IntegrationError::NotIntegrated`]，不接触任何真实系统。
 
 use std::collections::BTreeMap;
 
@@ -20,7 +20,6 @@ use super::{
 
 /// 生成"功能尚未接入"错误。
 fn not_integrated(capability: &'static str) -> IntegrationError {
-    // TODO(integration): 接入真实后端后删除本函数的全部调用点。
     IntegrationError::NotIntegrated(capability)
 }
 
@@ -28,22 +27,18 @@ pub struct StubClash;
 
 impl ClashGateway for StubClash {
     fn discover_all(&mut self) -> Vec<ClashDiscoveryResult> {
-        // TODO(integration): rf_core::clash::config_discovery
         Vec::new()
     }
 
     fn discover(&mut self, _preferred_mode: Option<AccessMode>) -> Option<ClashDiscoveryResult> {
-        // TODO(integration): rf_core::clash::config_discovery
         None
     }
 
     fn discover_candidates(&mut self, _mode: AccessMode) -> Vec<ClashDiscoveryResult> {
-        // TODO(integration): rf_core::clash::config_discovery
         Vec::new()
     }
 
     fn read_secret(&mut self, _mode: AccessMode) -> String {
-        // TODO(integration): rf_core::clash::config_discovery
         String::new()
     }
 
@@ -96,12 +91,10 @@ pub struct StubGuardian;
 
 impl GuardianGateway for StubGuardian {
     fn install_state(&mut self) -> GuardianInstallState {
-        // TODO(integration): rf_core::guardian::installer
         GuardianInstallState::NotInstalled
     }
 
     fn is_running(&mut self) -> bool {
-        // TODO(integration): rf_core::guardian::installer
         false
     }
 
@@ -134,19 +127,15 @@ pub struct StubWatchdog;
 
 impl Watchdog for StubWatchdog {
     fn configure(&mut self, _context: &WatchdogContext, _armed: bool) {
-        // TODO(integration): rf_core::watchdog::service
     }
 
     fn set_expected_rule_counts(&mut self, _managed: usize, _block: usize) {
-        // TODO(integration): rf_core::watchdog::service
     }
 
     fn set_config_reloading(&mut self, _reloading: bool) {
-        // TODO(integration): rf_core::watchdog::service
     }
 
     fn poll(&mut self) -> Vec<WatchdogEvent> {
-        // TODO(integration): rf_core::watchdog::service
         Vec::new()
     }
 }
@@ -170,7 +159,6 @@ impl ProbeGateway for StubProbe {
     }
 
     fn poll_bypass_scan(&mut self) -> Vec<BypassScanResult> {
-        // TODO(integration): rf_core::verification::bypass_inspector
         Vec::new()
     }
 }
@@ -183,7 +171,6 @@ impl Store for StubStore {
     }
 
     fn save_settings(&mut self, _settings: &AppSettings) -> Result<(), IntegrationError> {
-        // TODO(integration): rf_core::storage::database
         Ok(())
     }
 
@@ -192,12 +179,10 @@ impl Store for StubStore {
     }
 
     fn upsert_app(&mut self, _app: &ManagedApp) -> Result<(), IntegrationError> {
-        // TODO(integration): rf_core::storage::database
         Ok(())
     }
 
     fn set_app_enabled(&mut self, _app_id: &str, _enabled: bool) -> Result<(), IntegrationError> {
-        // TODO(integration): rf_core::storage::database
         Ok(())
     }
 
@@ -206,32 +191,26 @@ impl Store for StubStore {
         _app_id: &str,
         _paths: &[String],
     ) -> Result<(), IntegrationError> {
-        // TODO(integration): rf_core::storage::database
         Ok(())
     }
 
     fn delete_app(&mut self, _app_id: &str) -> Result<(), IntegrationError> {
-        // TODO(integration): rf_core::storage::database
         Ok(())
     }
 
     fn insert_alert(&mut self, alert: &AlertRecord) -> Result<AlertRecord, IntegrationError> {
-        // TODO(integration): rf_core::storage::database
         Ok(alert.clone())
     }
 
     fn recent_alerts(&mut self, _limit: usize) -> Result<Vec<AlertRecord>, IntegrationError> {
-        // TODO(integration): rf_core::storage::database
         Ok(Vec::new())
     }
 
     fn clear_alerts(&mut self) -> Result<(), IntegrationError> {
-        // TODO(integration): rf_core::storage::database
         Ok(())
     }
 
     fn poll_traffic(&mut self) -> Result<TrafficSnapshot, IntegrationError> {
-        // TODO(integration): rf_core::traffic::collector
         Ok(TrafficSnapshot::default())
     }
 
@@ -241,7 +220,6 @@ impl Store for StubStore {
         _range: StatsRange,
         _now: i64,
     ) -> Result<TrafficSummary, IntegrationError> {
-        // TODO(integration): rf_core::storage::database
         Ok(TrafficSummary::default())
     }
 
@@ -251,7 +229,6 @@ impl Store for StubStore {
         _since: i64,
         _until: i64,
     ) -> Result<Vec<TrafficBucket>, IntegrationError> {
-        // TODO(integration): rf_core::storage::database
         Ok(Vec::new())
     }
 
@@ -261,7 +238,6 @@ impl Store for StubStore {
         _range: StatsRange,
         _now: i64,
     ) -> Result<Vec<TrafficDailyBucket>, IntegrationError> {
-        // TODO(integration): rf_core::storage::database
         Ok(Vec::new())
     }
 
@@ -272,12 +248,10 @@ impl Store for StubStore {
         _limit: usize,
         _now: i64,
     ) -> Result<Vec<HostStat>, IntegrationError> {
-        // TODO(integration): rf_core::storage::database
         Ok(Vec::new())
     }
 
     fn clear_traffic_stats(&mut self) -> Result<(), IntegrationError> {
-        // TODO(integration): rf_core::storage::database
         Ok(())
     }
 
@@ -296,7 +270,6 @@ impl Store for StubStore {
 
 /// 返回一组桩后端。
 pub fn backends() -> Backends {
-    // TODO(integration): 替换为 rf-core 与守护进程的真实实现。
     Backends {
         clash: Box::new(StubClash),
         guardian: Box::new(StubGuardian),

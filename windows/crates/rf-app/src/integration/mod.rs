@@ -1,11 +1,8 @@
 //! 集成层：界面与 `rf-core` / 守护进程之间的唯一边界。
 //!
-//! 本文件是 `rf-app` 中唯一允许"先写接口、后接后端"的地方。状态编排与界面代码只依赖
-//! 这里定义的 trait，不直接调用 `rf-core` 的后端模块或守护进程。后端由并行的三个任务
-//! 实现；合并时把 [`backends`] 中的桩实现替换为真实实现即可，其余代码无需改动。
-//!
-//! 每个尚未接入后端的方法都返回 [`IntegrationError::NotIntegrated`]，并带有
-//! `TODO(integration)` 标记。
+//! 状态编排与界面代码只依赖这里定义的 trait，不直接调用 `rf-core` 的后端模块或守护进程。
+//! 真实后端实现在 [`backends`] 中（委托给 `rf-core` / `rf-proto`）；[`stubs`] 仅保留给界面
+//! 单元测试构造空后端使用，生产入口 `main.rs` 使用 [`real_backends`]。
 
 use std::collections::BTreeMap;
 
@@ -17,8 +14,10 @@ use rf_core::models::{
 use rf_core::rules::rule_generator::GeneratedRuleSets;
 use rf_proto::{GuardianConfig, GuardianStatus};
 
+pub mod backends;
 mod stubs;
 
+pub use backends::real_backends;
 pub use stubs::{backends, StubClash, StubGuardian, StubProbe, StubStore, StubWatchdog};
 
 // ---------------------------------------------------------------------------

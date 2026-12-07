@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use eframe::egui;
 use rf_app::app::AppCoordinator;
-use rf_app::integration::backends;
+use rf_app::integration::real_backends;
 use rf_app::ui::{main_window, UiState};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -52,7 +52,7 @@ impl RouteFenceApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_cjk_fonts(&cc.egui_ctx);
 
-        let mut coordinator = AppCoordinator::new(backends());
+        let mut coordinator = AppCoordinator::new(real_backends());
         coordinator.start();
 
         let mut ui_state = UiState::default();

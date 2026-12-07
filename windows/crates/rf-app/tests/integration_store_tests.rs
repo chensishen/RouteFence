@@ -108,9 +108,19 @@ fn traffic_summary_reads_recorded_buckets() {
 
 #[test]
 fn manual_secret_is_optional_on_this_platform() {
-    // 非 Windows 平台凭据库不可用，这里应安全地返回空值 / 成功，而不是报错。
+    // 未保存过时必须返回空值而不是错误（Windows 凭据库把「未找到」误报为错误，曾由 CI 抓出）。
     let (mut store, _db) = store();
-    let _ = store.load_manual_secret().expect("读取手动密钥");
-    store.save_manual_secret("secret").expect("保存手动密钥");
+    assert_eq!(store.load_manual_secret().expect("读取手动密钥"), None);
+
+    if cfg!(windows) {
+        // Windows 上凭据库可用，做一次完整的写入 / 读取 / 删除往返（使用测试专用服务名）。
+        store.save_manual_secret("s3cr3t").expect("保存手动密钥");
+        assert_eq!(
+            store.load_manual_secret().expect("重新读取手动密钥").as_deref(),
+            Some("s3cr3t")
+        );
+    }
+
     store.delete_manual_secret().expect("删除手动密钥");
+    assert_eq!(store.load_manual_secret().expect("删除后读取手动密钥"), None);
 }

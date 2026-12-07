@@ -114,6 +114,38 @@ impl SecretStore {
 // Windows Credential Manager 实现
 // ---------------------------------------------------------------------------
 
+/// `HRESULT`（`windows` crate 的 `Error::code()`）是否表示 Win32 的 `ERROR_NOT_FOUND`。
+///
+/// 这些 Win32 API 经 `windows` crate 包装后返回的是 `HRESULT_FROM_WIN32(code)`
+/// 形式的值（例如 `ERROR_NOT_FOUND` 1168 变为 `0x80070490`），而不是裸的 1168。
+/// 只比较完整的 `HRESULT` 会永远不相等——这个 bug 曾让「读取不存在的手动 Secret」
+/// 在真实 Windows 上被当成错误上报。
+#[cfg_attr(not(windows), allow(dead_code))] // 非 Windows 构建只由本文件的单元测试使用。
+pub(crate) fn is_not_found_hr(hr: i32) -> bool {
+    /// Win32 `ERROR_NOT_FOUND`。
+    const ERROR_NOT_FOUND_CODE: u32 = 1168;
+    let raw = hr as u32;
+    raw == ERROR_NOT_FOUND_CODE || (raw >> 16 == 0x8007 && (raw & 0xFFFF) == ERROR_NOT_FOUND_CODE)
+}
+
+#[cfg(test)]
+mod not_found_hresult_tests {
+    use super::is_not_found_hr;
+
+    #[test]
+    fn win32_not_found_wrapped_in_hresult_is_recognised() {
+        // ERROR_NOT_FOUND 1168 -> HRESULT_FROM_WIN32 -> 0x80070490 (-2147023728)
+        assert!(is_not_found_hr(0x8007_0490u32 as i32));
+        assert!(is_not_found_hr(1168));
+    }
+
+    #[test]
+    fn other_errors_are_not_mistaken_for_not_found() {
+        assert!(!is_not_found_hr(0x8007_0005u32 as i32)); // ERROR_ACCESS_DENIED
+        assert!(!is_not_found_hr(0));
+    }
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod platform {
@@ -121,7 +153,6 @@ mod platform {
     use std::ptr::null_mut;
 
     use windows::core::HSTRING;
-    use windows::Win32::Foundation::ERROR_NOT_FOUND;
     use windows::Win32::Security::Credentials::{
         CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_TYPE_GENERIC,
         CRED_PERSIST_LOCAL_MACHINE,
@@ -138,7 +169,7 @@ mod platform {
 
     /// 系统错误是否为「未找到」。
     fn is_not_found(err: &windows::core::Error) -> bool {
-        err.code().0 as u32 == ERROR_NOT_FOUND.0
+        super::is_not_found_hr(err.code().0)
     }
 
     pub(super) fn load(target: &str) -> Result<Option<String>, SecretStoreError> {

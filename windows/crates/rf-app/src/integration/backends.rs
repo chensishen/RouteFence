@@ -428,8 +428,12 @@ impl RealStore {
     }
 
     /// 用独立数据库构造（仅作流量/设置缓存，不含共享 Clash 状态），供测试使用。
+    ///
+    /// 凭据库使用独立的服务名，避免在真实 Windows 上读写用户实际的 Clash Secret。
     pub fn for_tests(database: Arc<DatabaseManager>) -> Self {
-        Self::new(database, Arc::new(Mutex::new(ClashState::default())))
+        let mut store = Self::new(database, Arc::new(Mutex::new(ClashState::default())));
+        store.secrets = SecretStore::new("com.routeguard.app.clash-secret.test");
+        store
     }
 
     fn cache_app(&mut self, app: &ManagedApp) {

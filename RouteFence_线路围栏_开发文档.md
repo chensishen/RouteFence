@@ -1,6 +1,6 @@
 # RouteFence（线路围栏）开发文档
 
-文档版本：v1.5（智能识别切换与切换期零本地泄漏） ｜ 日期：2026-12-06 ｜ 应用版本：v0.2.0
+文档版本：v1.5.1（开关与 VPN 状态机 2×2 零泄漏加固） ｜ 日期：2026-12-07 ｜ 应用版本：v0.2.0
 
 > 阅读指引：需求编号 R1–R10；已知问题与改造编号 K1–K7（第 14 节）。本版对原文的修正、合并与版本变更汇总于**附录 A**。产品显示名为 **RouteFence（线路围栏）**；工程标识符（`RouteGuard.app`、`RouteGuardDaemon`、`managed-apps`、`wgOutboundName` 等）保持向后兼容，术语对照见 3.1。
 
@@ -135,6 +135,11 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属代�
 | 暂停围栏 / 关闭单应用 / 无已启用的围栏内应用 | 关（或单应用关、或无已启用应用） | 任意 | 任意 | 移出规则集并刷新系统 DNS 缓存，恢复默认网络（`已移出围栏`；守护处于 `paused`） | 正常联网 | 正常 |
 
 > 徽章说明：`线路异常` 表示线路开启且 VPN 在线，但出现 `off_route` 偏离连接或未解除的旁路疑似泄漏告警（保护仍在，需用户关注）。原 `已冻结` 徽章随 `freeze` 策略一并移除。
+>
+> **v1.5.1 状态转换核心不变式（2×2 开关 × VPN 矩阵）**：**关闭功能时可以本地连接，开启功能时绝不能本地连接**。
+> - **关闭功能立即恢复本地/默认连接**：关闭围栏总开关、关闭单应用开关或移出最后一个已启用应用时，必须先将守护切入 `.paused`（卸载全部覆盖路由并刷新系统 DNS），再清理 Clash 规则集与存量连接并核验状态，确保零卡顿恢复默认网络。
+> - **开启功能立即切断既有本地连接**：开启围栏总开关、启用单应用或添加应用时，始终同步写入规则并核验 FlClash `ruleCount` / Verge 重载结果（不一致立即触发全量重载自愈），**同时无条件切断目标应用在 Clash 内的既有 `DIRECT`/旧连接**，在 `WatchdogService.pollOnce` 刷新最新健康度后再解除切换屏障并同步守护。
+> - **VPN 开关零延迟切换**：VPN 由开转关立即触发 `syncGuardianNow(forceFlushDNS: true)` 接管 `.blocking`；VPN 由关转开立即切断预置陈旧连接，若规则未就绪则零等待触发 `applyAutoHealIfNeeded`，待全链路合规后立即刷新 DNS、释放守护路由并切断残留连接。
 
 ---
 
@@ -215,14 +220,14 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属代�
 
 ### 6.1 应用管理与统一开关
 
-- **添加应用**：通过系统选择器选取 `.app`，读取名称、Bundle ID、图标与标准化包路径；拒绝将系统关键路径或 Clash 客户端自身纳入围栏列表（`ProcessController.isProtectedSystemOrClashPath`）。
+- **添加应用**：通过系统选择器选取 `.app`，读取名称、Bundle ID、图标与标准化包路径；拒绝将系统关键路径或 Clash 客户端自身纳入围栏列表（`ProcessController.isProtectedSystemOrClashPath`）。添加后同步校验 Clash 规则生效、切断该应用既有 `DIRECT` 连接、刷新预期规则数与看门狗状态并同步守护。
 - **单应用开关（「加入围栏」）**：
-  - 开启（`enabled = true`）：纳入统一线路策略（专线开时走 WG；专线关或 VPN 离线时断网）。
-  - 关闭（`enabled = false`）：从规则集与断网守护中移出，关闭存量连接并刷新系统 DNS 缓存（清除残留 Fake-IP），恢复默认网络；流量统计仍继续记录以便对照。
-- **扩展路径（`extraPaths`）**：为调用包外 CLI / 守护进程的应用手动补充路径。
+  - 开启（`enabled = true`）：纳入统一线路策略（专线开时走 WG；专线关或 VPN 离线时立即由守护断网），同步校验 FlClash `ruleCount`（不足时自动触发全量重载自愈），**强制切断该应用在 Clash 内的既有直连连接**，刷新健康度与 DNS 序号后同步守护。
+  - 关闭（`enabled = false`）：从规则集与断网守护中移出（若已无任何启用应用，守护立即切入 `.paused`），先下调预期规则数再同步 Clash 规则、关闭存量连接、刷新看门狗健康度并强制刷新系统 DNS 缓存（清除残留 Fake-IP），立即恢复本地/默认网络；流量统计仍继续记录以便对照。
+- **扩展路径（`extraPaths`）**：为调用包外 CLI / 守护进程的应用手动补充路径，变更后同步规则校验、切断相关连接并刷新健康度。
 - **统一总控**：
-  - 「围栏总开关」（`masterEnabled`）：一键启用或暂停整个围栏。
-  - 「专属线路开关」（`lineEnabled`）：一键在「全部围栏内应用强制走指定线路」与「全部围栏内应用 `REJECT` 断网」之间切换，切换时主动切断围栏内应用既有连接。
+  - 「围栏总开关」（`masterEnabled`）：关闭时**先**清除非安全出站标记并令守护立即切入 `.paused` + 刷新 DNS，再清理 Clash 规则集与受影响应用存量连接、重查健康度并二次刷新 DNS，确保立刻可本地联网；开启时全程受 `withTransitionBarrier` 切换屏障保护，校验 Clash 规则实际条数并**强制切断全部围栏内应用既有连接**，刷新健康度后才放行。
+  - 「专属线路开关」（`lineEnabled`）：一键在「全部围栏内应用强制走指定线路」与「全部围栏内应用 `REJECT` 断网」之间切换，切换时校验规则生效并主动切断围栏内应用既有连接；重新开启线路恢复通行时，清理 `managed-apps-block` 后强制刷新系统 DNS，避免残留被拒套接字卡死。
 
 ### 6.2 双规则集生成、热更新与持久化自愈
 
@@ -637,3 +642,12 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属代�
   2. **智能节点跟随（`SmartOutboundResolver` + `AppSettings.autoFollowActiveNode`）**：默认开启，递归解析 Clash 主策略组当前选中的独立代理叶子节点并自动同步规则与断旧连；若在 Clash 中切到 `DIRECT` / `REJECT` / `PASS` / `COMPATIBLE` 或无可识别叶子，严格遵守 F1/F4 不变式绝不跟随，立即进入 fail-closed `REJECT` + 围栏守护阻断；设置页提供「智能跟随 Clash 当前节点」开关，关闭时保持严格锁定模式；`AppSettings` 采用全字段 `decodeIfPresent` 保持旧版 SQLite JSON 向后兼容。
   3. **切换期零本地泄漏屏障（Transition Barrier）与 Verge 脚本加固**：切换客户端、切换节点/订阅、规则修补重载以及 `outboundSafety` 不合规 / `lineDownBlocked` / 非 `Rule` 模式期间显式置位 `GuardianConfig.transitionBlocking = true`，强制 `RouteGuardDaemon` 持续保持 `.blocking` 直至全链路验证通过，并切断存量连接与按需刷新 DNS 缓存；同步加固 `ClashVergeConfigPatcher`（`Script.js`、`Merge.yaml`、`clash-verge.yaml`）并使 Service Mode `PUT /configs?force=false` 改用 `{"payload": ...}` 内联 YAML 规避 `SAFE_PATHS` HTTP 400，彻底消除切换订阅时的 `proxy [...] not found` 校验失败。
   4. **守护提权与 IPC 抗抖动加固**：`RouteGuardDaemon` 补充 `setuid(0)` real-UID 提升与非阻塞 IPC 状态快照；`AppCoordinator` 增加守护启动 socket 就绪等待、瞬时 IPC 失败单次重试与连续失败防抖，并由 `ProtectionEvaluator` 精确透传守护 `lastError`。
+
+### A.8 v1.5.1 变更说明（开关与 VPN 状态机 2×2 加固）
+
+- **2×2 开关 × VPN 状态转换与零延迟恢复保证**：修复启用/停用围栏总开关、单应用开关、专属线路开关及 VPN 开关交织时的「无法访问」与「仍连本地」竞态：
+  1. **关闭功能立即恢复本地/默认连接**：`toggleMasterEnabled(false)`、最后应用关闭及 `setAppEnabled(..., false)` / `removeApp` 立即使守护进入 `.paused`（或移出对应应用）并刷新 DNS 缓存，再清理 Clash 规则、切断旧连接与同步预期规则数。
+  2. **开启功能立即切断既有本地连接并验证规则生效**：`toggleMasterEnabled(true)`（`withTransitionBarrier` 护航）、`setAppEnabled(..., true)` 与 `addApp` 均强制切断目标应用在 Clash 内的既有 `DIRECT` 连接，并在 `syncRulesToClash(..., verifyAndAutoRepair: true)` 后主动查询 FlClash `/providers/rules` 校验实际 `ruleCount`（出现 `ruleCount: 0` 等未生效情况时立即回退执行全量 `FlClashConfigPatcher.applyAndReload` 自愈），并在释放守护前主动调用 `watchdog.pollOnce(forceDelayProbe: false)` 刷新最新健康度。
+  3. **守护 `IDLE` 热备与无第二 TUN 干扰**：守护仅在 `.blocking` 态按需维护覆盖路由与断网引擎，`.paused` / `.yieldedToVPN`（`IDLE`）期间绝不以第二 TUN 抢占系统默认路由，确保 Clash/本地网络畅通无阻。
+  4. **守护切入或改规则即 `DELETE /connections` + 批量路由极速接管**：进入/退出阻断、调整规则集与切出切换屏障时，均配合控制口连接清理与系统 DNS 缓存刷新，彻底消除陈旧 `DIRECT` 或 `REJECT` 套接字滞留，并以批量路由快速接管/释放。
+  5. **VPN 开启零延迟自愈**：`handleWatchdogHealthUpdate` 追踪 `wasVPNActive` 与 `wasFullyProtected` 边沿转换；VPN 由开转关立即触发 `syncGuardianNow(forceFlushDNS: true)` 零等待封闭；VPN 由关转开立即切断预置陈旧连接，若规则或模式未合规立即异步触发 `applyAutoHealIfNeeded`，待 `isFullyProtected` 达成时立即清理旧连接并执行 `syncGuardianNow(forceFlushDNS: true)` 恢复专线通行。

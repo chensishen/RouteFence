@@ -47,7 +47,7 @@ public enum ProtectionEvaluator {
         return status.state == .blocking && status.tunActive && status.routesInstalled
     }
 
-    /// K5 出站合规判定：纯 WireGuard 叶子节点不触发自动断网；策略组 / 非 WireGuard / 缺失出站必须触发 `lineDownBlocked`
+    /// K5 出站合规判定：独立代理叶子节点不触发自动断网；策略组 / 内建伪出站 / 缺失出站必须触发 `lineDownBlocked`
     public static func shouldTriggerLineDownBlock(outboundSafety: OutboundSafetyStatus) -> Bool {
         !outboundSafety.isValid
     }
@@ -171,7 +171,7 @@ public enum ProtectionEvaluator {
             )
         }
 
-        // 5. K5 出站安全校验失败（策略组 / 非 WireGuard / 缺失）或已触发线路阻断 -> 紫色围栏封闭
+        // 5. K5 出站安全校验失败（策略组 / 内建伪出站 / 缺失）或已触发线路阻断 -> 紫色围栏封闭
         let outboundUnsafe = shouldTriggerLineDownBlock(outboundSafety: health.outboundSafety)
         if outboundUnsafe || lineDownBlocked {
             let reason = outboundUnsafe
@@ -189,7 +189,7 @@ public enum ProtectionEvaluator {
             )
         }
 
-        // 6. 正常运行（专线通行），汇总非致命告警（IPv6、DNS、纯 WG 叶子延迟超时、单次核心探测抖动、偏离/旁路告警）
+        // 6. 正常运行（专线通行），汇总非致命告警（IPv6、DNS、代理叶子延迟超时、单次核心探测抖动、偏离/旁路告警）
         var warnings: [String] = []
         if !health.coreReachable && consecutiveCoreFailures > 0 {
             warnings.append("Clash 控制口瞬时探测失败（第 \(consecutiveCoreFailures) 次），等待重试确认")
@@ -201,7 +201,7 @@ public enum ProtectionEvaluator {
             warnings.append("DNS 未启用 respect-rules，存在 DNS 泄漏风险")
         }
         if let delayError = health.outboundDelayError, !delayError.isEmpty {
-            warnings.append("WireGuard 叶子节点延迟探测超时：\(delayError)")
+            warnings.append("代理叶子节点延迟探测超时：\(delayError)")
         }
         if hasOffRouteOrBypassAlert {
             warnings.append("检测到出站偏离或疑似旁路直连告警")
@@ -212,7 +212,7 @@ public enum ProtectionEvaluator {
             state: .normal,
             statusLight: hasAnyWarning ? .yellow : .green,
             headline: hasAnyWarning ? "专线通行（存在告警）" : "专线通行",
-            detail: warnings.isEmpty ? "围栏内应用正经由指定 WireGuard 专属线路通行。" : warnings.joined(separator: "；"),
+            detail: warnings.isEmpty ? "围栏内应用正经由指定专属代理线路通行。" : warnings.joined(separator: "；"),
             warnings: warnings,
             shouldBlockLine: false,
             isCoreConsideredDown: false,
@@ -268,18 +268,26 @@ public enum ProtectionEvaluator {
         guardianStatus: GuardianStatus?,
         settings: AppSettings
     ) -> String {
-        if settings.onCoreDown == .disconnectOnly {
-            return "保护策略为「仅断开连接」，未启用内置断网守护"
+        if settings.onCoreDown != .blockNetwork {
+            return "当前策略为「仅断开连接」，未启用内置断网守护"
         }
         guard let status = guardianStatus else {
             return "内置断网守护未授权或 IPC 不可达"
         }
-        if let lastError = status.lastError, !lastError.isEmpty {
-            return "内置断网守护异常：\(lastError)"
+        let trimmedError = status.lastError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedError.isEmpty {
+            return "内置断网守护异常（\(trimmedError)）"
         }
-        if status.state == .blocking && (!status.tunActive || !status.routesInstalled) {
-            return "内置断网守护 TUN 或覆盖路由未就绪"
+        switch status.state {
+        case .paused:
+            return "内置断网守护处于暂停状态"
+        case .yieldedToVPN:
+            return "内置断网守护尚未切入阻断状态"
+        case .blocking:
+            if !status.tunActive || !status.routesInstalled {
+                return "内置断网守护 TUN 或覆盖路由未就绪"
+            }
+            return "内置断网守护当前状态为 \(status.state.rawValue)，未执行阻断"
         }
-        return "内置断网守护当前状态为 \(status.state.rawValue)，未执行阻断"
     }
 }

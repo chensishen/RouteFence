@@ -156,7 +156,7 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属代�
    - 支持一键修补 `config.yaml` 与活动 profile（自动备份 `.routeguard.bak`），通过 `PUT /configs?force=true` 热重载并刷新规则集。
 2. **Clash Verge Rev 控制接口模式（`vergeController`）**
    - 自动识别 Service 模式（Unix Socket `unix:///var/run/clash-verge-service/users/<uid>/verge-mihomo.sock`）、Sidecar Unix Socket 模式（配置中的 `external-controller-unix`，如 `/var/folders/.../T/verge-mihomo.sock`）与 Sidecar HTTP 模式（loopback `external-controller`），按「Service Socket → 存在的 `external-controller-unix` → HTTP loopback」顺序探测。
-   - 采用 `type: inline` 内联规则集，经 `PUT /configs?force=false` 热重载，规避 Service 模式的 `SAFE_PATHS` 限制；重载时对齐当前运行中的 `tun.enable`，避免误开关 TUN，并在重载后校验规则。
+   - 采用 `type: inline` 内联规则集，经 `PUT /configs?force=false` 热重载，规避 Service 模式的 `SAFE_PATHS` 限制；向 Clash Verge Rev Service Mode 下发配置重载时必须使用 `{"payload": <inline YAML>}` 请求体（避免传递外部 `{"path": ...}` 触发 Service Mode `SAFE_PATHS` `[/Library/Application Support/clash-verge-service/users/<uid>/runtime]` HTTP 400 拒绝）；重载时对齐当前运行中的 `tun.enable`，避免误开关 TUN，并在重载后校验规则。
    - **持久化自愈**：由于 Verge 2.x 会忽略 `Merge.yaml` 中的 `prepend-rules`，置顶规则须由全局脚本写入。自动修补 `profiles/Merge.yaml`（内联 rule-providers 与 DNS 配置，YAML 采用 0 空格缩进防折叠）、`profiles/Script.js`（把用户原有 `main` 包装为 `__rgUserMain`，在每次重启、切换配置或开关 TUN 时重新置顶 `managed-apps-block` 与 `managed-apps`）以及 `dns_config.yaml`。
 3. **独立 Mihomo 内核模式（`standaloneCore`）**：仅在枚举与配置层预留，**尚未实现**。
 
@@ -279,7 +279,7 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属代�
 - **非驻留架构**（对标 FlClash 模型）：
   - 不安装 `/Library/LaunchDaemons` 后台服务（授权时自动清理旧版残留 plist）。
   - 首次点击「启用内置断网保护」时，通过非 TCC 临时目录暂存并弹出一次管理员授权，将 `RouteGuardDaemon`（`root:admin 04750`，setuid）与 `mihomo`（`root:admin 0750`）安装至 `/Library/Application Support/RouteGuard/embedded/`；守护二进制随应用更新时需重新授权。
-  - `RouteGuard.app` 启动时以子进程方式拉起 `RouteGuardDaemon --embedded --parent-pid <appPID>`，通过受 UID/GID 校验的 Unix Socket（`/var/run/routeguard-daemon.sock`）同步配置与状态；App 退出时经 IPC `shutdown` 优雅关闭并清理全部路由与 TUN。
+  - `RouteGuard.app` 启动时以子进程方式拉起 `RouteGuardDaemon --embedded --parent-pid <appPID>`，守护进程在创建控制资源前通过 `setuid(0)` 将 real UID 提升为 `root`（使后续 `route`、SystemConfiguration 等子进程与特权调用一致以 root 权限运行）；主应用在启动及重启守护后最多等待 2.0s（80ms 轮询）确认 `/var/run/routeguard-daemon.sock` 就绪再发起 IPC，并对单次瞬时 IPC 失败执行自动重连/重试，避免刚拉起守护即误报 `ENOENT` 或瞬时抖动闪烁红色横幅；App 退出时经 IPC `shutdown` 优雅关闭并清理全部路由与 TUN。
   - 实例与资源管理：`daemon.lock` 保证单实例，文件描述符使用 `O_CLOEXEC`；若发现残留 / 孤儿 `mihomo` 占用控制端口（HTTP 401），自动清理并洁净重启。
 - **状态机（`GuardianDecisionEngine`）**：
   - `paused`：`masterEnabled == false` 或无已启用围栏内应用 → 关闭守护 TUN、卸载所有覆盖路由。
@@ -298,7 +298,7 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属代�
     4. `IP-CIDR,198.18.0.0/15,REJECT,no-resolve`（丢弃残留的 Clash Fake-IP，防止泄漏到物理网卡）。
     5. `MATCH,DIRECT`（放行其余围栏外应用，保障正常本地上网）。
   - **自动刷新系统 DNS 缓存**：进入 / 退出阻断模式、移出单个应用、或关闭围栏总开关时自动刷新，避免应用因缓存旧 Fake-IP（`198.18.x.x`）而无法立即恢复本地访问。
-  - **抗重启与防误重载**：IPC 读超时放宽至 10 秒，防止守护繁忙时被误判失联而强杀；规则文件按需写入（内容未变不覆写），普通状态同步不触发整包重载，避免内置 `mihomo` 重启造成无规则窗口。
+  - **抗重启与防误重载**：IPC 读超时放宽至 10 秒，且状态查询（`status`）采用非阻塞原子快照返回，避免路由切换或 `mihomo` 启停期间阻塞状态拉取导致超时；规则文件按需写入（内容未变不覆写），普通状态同步不触发整包重载，避免内置 `mihomo` 重启造成无规则窗口；若守护回报非空 `lastError` 且未处于 `.blocking`，界面与 `ProtectionEvaluator` 会直接透传真实异常原因。
 - **Fail-Safe 兜底**：守护 TUN 启动失败或内置 `mihomo` 意外崩溃退出时，立即卸载全部覆盖路由并刷新 DNS，确保不会连带使围栏外应用断网。
 
 ### 6.6 线路与出口验证
@@ -538,7 +538,8 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属代�
   - **智能识别客户端切换**：当前选定客户端内核已退出且控制口不可达、且检测到另一受支持 Clash 客户端运行并可达时，自动无缝切换 `accessMode` / 控制口 / 密钥 / 规则路径并按 `outboundByClient` 记忆各客户端上次合规代理叶子节点；当前客户端仍在运行时保持粘性不乱切。
   - **智能跟随节点与订阅（`SmartOutboundResolver` + `autoFollowActiveNode`）**：默认开启自动跟随，递归解析 Clash 主策略组当前选中的合规独立代理叶子节点并自动重补规则、断开旧连接；遇到 `DIRECT` / `REJECT` / `PASS` / `COMPATIBLE` 时严禁跟随，立即切入 fail-closed `REJECT` + 围栏守护阻断；关闭该开关时进入严格锁定模式。
   - **切换期零本地泄漏屏障（Transition Barrier）**：在客户端切换、节点/订阅切换、规则修补重载以及 `outboundSafety` 不合规 / `lineDownBlocked` / `isRuleMode == false` 期间显式置位 `GuardianConfig.transitionBlocking = true`（并将 `expectedRuleProvidersHealthy` 严格绑定全链路合规），强制 `RouteGuardDaemon` 提前进入并持续保持 `.blocking` 直至新客户端、TUN、合规叶子出站与置顶规则全部验证通过，切换完成时切断围栏内应用存量连接并按需刷新 DNS 缓存。
-  - **Clash Verge 补丁加固**：加固 `ClashVergeConfigPatcher` 的 `Script.js`、`Merge.yaml` 与 `clash-verge.yaml`，全面处理 `proxies: null` / `proxies: []` / `proxy-providers` 与 `Merge.yaml` 残留规则，确保任何不存在于 `proxies` / `proxy-groups` 的目标出站一律 fail-closed 回退为 `REJECT`。
+  - **Clash Verge 补丁加固**：加固 `ClashVergeConfigPatcher` 的 `Script.js`、`Merge.yaml` 与 `clash-verge.yaml`，全面处理 `proxies: null` / `proxies: []` / `proxy-providers` 与 `Merge.yaml` 残留规则，确保任何不存在于 `proxies` / `proxy-groups` 的目标出站一律 fail-closed 回退为 `REJECT`；热重载统一通过 `PUT /configs?force=false` 发送 `{"payload": ...}` 内联 YAML，彻底解决 Service Mode `SAFE_PATHS`（`[/Library/Application Support/clash-verge-service/users/<uid>/runtime]`）HTTP 400 报错。
+  - **守护特权与 IPC 抗抖动加固**：`RouteGuardDaemon` 启动时执行 `setuid(0)` 提升 real UID 并对 IPC 状态查询返回非阻塞快照；`AppCoordinator` 在启动/重拉起守护后等待 `/var/run/routeguard-daemon.sock` 就绪（最长 2.0s，80ms 间隔），并在单次 IPC 失败时执行单次重连重试且以 `consecutiveGuardianIPCFailures` 防抖，同时精确透传守护 `lastError`。
 - **验收**：见 12.3 第 11 项，并在 `SmartOutboundResolverTests` 中补充向后兼容解码、嵌套策略组跟随、F1/F4 `DIRECT`/`REJECT` 拦截、环路保护、严格锁定模式与 Verge `Script.js`/`Merge.yaml` 加固测试。
 
 ---
@@ -634,4 +635,5 @@ RouteFence 的目标：为选定应用围出一条**不可回退**的专属代�
 - **新增智能识别客户端与节点/订阅切换（K7 / M3.10）**：基于 2026-12-06 21:51–22:00 FlClash ↔ Clash Verge Rev 实测日志，纳入三项核心能力：
   1. **粘性客户端自动切换**：当前选定客户端内核已退出且控制口不可达、同时检测到另一受支持 Clash 客户端运行且可达时，自动无缝切换 `accessMode` / 控制口 / 密钥 / 规则路径，并通过 `AppSettings.outboundByClient` 按客户端记忆上次合规代理节点；当前客户端仍运行时保持粘性不乱切。
   2. **智能节点跟随（`SmartOutboundResolver` + `AppSettings.autoFollowActiveNode`）**：默认开启，递归解析 Clash 主策略组当前选中的独立代理叶子节点并自动同步规则与断旧连；若在 Clash 中切到 `DIRECT` / `REJECT` / `PASS` / `COMPATIBLE` 或无可识别叶子，严格遵守 F1/F4 不变式绝不跟随，立即进入 fail-closed `REJECT` + 围栏守护阻断；设置页提供「智能跟随 Clash 当前节点」开关，关闭时保持严格锁定模式；`AppSettings` 采用全字段 `decodeIfPresent` 保持旧版 SQLite JSON 向后兼容。
-  3. **切换期零本地泄漏屏障（Transition Barrier）与 Verge 脚本加固**：切换客户端、切换节点/订阅、规则修补重载以及 `outboundSafety` 不合规 / `lineDownBlocked` / 非 `Rule` 模式期间显式置位 `GuardianConfig.transitionBlocking = true`，强制 `RouteGuardDaemon` 持续保持 `.blocking` 直至全链路验证通过，并切断存量连接与按需刷新 DNS 缓存；同步加固 `ClashVergeConfigPatcher`（`Script.js`、`Merge.yaml`、`clash-verge.yaml`），彻底消除切换订阅时的 `proxy [...] not found` 校验失败。
+  3. **切换期零本地泄漏屏障（Transition Barrier）与 Verge 脚本加固**：切换客户端、切换节点/订阅、规则修补重载以及 `outboundSafety` 不合规 / `lineDownBlocked` / 非 `Rule` 模式期间显式置位 `GuardianConfig.transitionBlocking = true`，强制 `RouteGuardDaemon` 持续保持 `.blocking` 直至全链路验证通过，并切断存量连接与按需刷新 DNS 缓存；同步加固 `ClashVergeConfigPatcher`（`Script.js`、`Merge.yaml`、`clash-verge.yaml`）并使 Service Mode `PUT /configs?force=false` 改用 `{"payload": ...}` 内联 YAML 规避 `SAFE_PATHS` HTTP 400，彻底消除切换订阅时的 `proxy [...] not found` 校验失败。
+  4. **守护提权与 IPC 抗抖动加固**：`RouteGuardDaemon` 补充 `setuid(0)` real-UID 提升与非阻塞 IPC 状态快照；`AppCoordinator` 增加守护启动 socket 就绪等待、瞬时 IPC 失败单次重试与连续失败防抖，并由 `ProtectionEvaluator` 精确透传守护 `lastError`。

@@ -1,0 +1,69 @@
+name: Release (Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    working-directory: windows
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+
+      - name: Build release
+        run: cargo build --release -p rf-app -p rf-daemon -p rf-probe
+
+      - name: Inject icon and version resources into daemon and probe
+        shell: pwsh
+        run: |
+          $base = 'target/release/build'
+          $daemon = Get-ChildItem -Path $base -Recurse -Filter 'rf_daemon_resources.o' | Select-Object -First 1 -ExpandProperty FullName
+          $probe  = Get-ChildItem -Path $base -Recurse -Filter 'rf_probe_resources.o'  | Select-Object -First 1 -ExpandProperty FullName
+          cargo rustc --release -p rf-daemon --bin rf-daemon -- -C "link-arg=$daemon"
+          if ($LASTEXITCODE -ne 0) { throw "rf-daemon 资源注入失败" }
+          cargo rustc --release -p rf-probe --bin rf-probe -- -C "link-arg=$probe"
+          if ($LASTEXITCODE -ne 0) { throw "rf-probe 资源注入失败" }
+
+      - name: Assemble dist and package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/RouteFence.exe dist/RouteFence.exe -Force
+          # 守护与探针保持 Cargo 目标名 rf-daemon.exe / rf-probe.exe，不改名。
+          Copy-Item target/release/rf-daemon.exe dist/rf-daemon.exe -Force
+          Copy-Item target/release/rf-probe.exe dist/rf-probe.exe -Force
+          $files = 'RouteFence.exe', 'rf-daemon.exe', 'rf-probe.exe'
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash (Join-Path dist $file) -Algorithm SHA256).Hash.ToLower()
+            "$hash  $file"
+          }
+          Set-Content -Path dist/SHA256SUMS -Value $lines -Encoding ascii
+          # 打包三个可执行文件为 zip（不捆绑 mihomo）。
+          Compress-Archive -Path dist/RouteFence.exe, dist/rf-daemon.exe, dist/rf-probe.exe -DestinationPath dist/RouteFence-windows-x86_64.zip -Force
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: RouteFence Windows ${{ github.ref_name }}
+          files: |
+            windows/dist/RouteFence-windows-x86_64.zip
+            windows/dist/SHA256SUMS
+          generate_release_notes: true

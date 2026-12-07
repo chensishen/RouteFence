@@ -1,0 +1,6 @@
+[package]
+name = "rf-daemon"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

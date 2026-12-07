@@ -1,0 +1,13 @@
+[package]
+name = "rf-core"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+# 规则生成器等可移植逻辑同时在 macOS 主机跑测试、在 Windows 上运行；不在 `cfg(windows)` 里。
+name = "rf_core"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

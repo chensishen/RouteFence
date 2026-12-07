@@ -6,3 +6,4 @@ dist/
 *.xcworkspace
 *.xcodeproj
 /tmp/
+windows/target/

@@ -4,7 +4,9 @@
 //! 各 `mod.rs` 仅声明子模块，后续任务同样无需改动。
 
 #![deny(warnings)]
-#![forbid(unsafe_code)]
+// 经协调者批准由 `forbid` 改为 `deny`：`windows` crate 的函数全部是 `unsafe`，Windows 专用
+// 模块需要局部的 `#[allow(unsafe_code)]` 才能调用。可移植代码保持零 `unsafe`。
+#![deny(unsafe_code)]
 
 pub mod clash;
 pub mod environment;

@@ -132,6 +132,15 @@ pub fn unique_id() -> String {
     format!("{millis:x}-{count:x}")
 }
 
+/// 统计区间的中文名称（与 macOS 版的 `StatsRange.rawValue` 一致）。
+pub fn stats_range_name(range: rf_core::models::StatsRange) -> &'static str {
+    match range {
+        rf_core::models::StatsRange::Today => "今日",
+        rf_core::models::StatsRange::Last7Days => "近 7 天",
+        rf_core::models::StatsRange::Last30Days => "近 30 天",
+    }
+}
+
 /// 客户端接入模式的简称。
 pub fn access_mode_short_name(mode: AccessMode) -> &'static str {
     match mode {

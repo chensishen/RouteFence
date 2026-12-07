@@ -79,10 +79,21 @@ fn is_absolute(path: &str) -> bool {
     drive || path.starts_with(r"\\")
 }
 
+/// 把添加应用的校验错误转换为可直接显示的中文说明。
+pub fn describe_add_error(error: AddAppError) -> String {
+    match error {
+        AddAppError::InvalidPath => String::from("无效的应用路径。"),
+        AddAppError::ProtectedPath(path) => format!(
+            "安全拒绝：不能将系统关键路径、Clash 客户端或 RouteFence 自身加入围栏（{path}）。"
+        ),
+        AddAppError::AlreadyAdded(name) => format!("该应用已在围栏列表中：{name}"),
+    }
+}
+
 impl AppCoordinator {
     /// 把一个可执行文件加入围栏。
-    pub fn add_app(&mut self, path: &str) -> Result<(), AddAppError> {
-        validate_new_app(path, &self.state.apps)?;
+    pub fn add_app(&mut self, path: &str) -> Result<(), String> {
+        validate_new_app(path, &self.state.apps).map_err(describe_add_error)?;
         let exe_path = AppPathMatcher::normalize_path(path);
         let name = file_name_without_extension(&exe_path);
         let app = ManagedApp::new(

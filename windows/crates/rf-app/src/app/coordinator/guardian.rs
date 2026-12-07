@@ -3,7 +3,7 @@
 use rf_core::models::{AppSettings, CoreDownAction};
 use rf_proto::{GuardianAppEntry, GuardianConfig, GuardianState, GuardianStatus};
 
-use crate::integration::{GuardianInstallState, IntegrationError};
+use crate::integration::GuardianInstallState;
 
 use super::{AppCoordinator, SyncedFlags};
 
@@ -222,11 +222,6 @@ impl AppCoordinator {
                     Some(format!("卸载围栏守护服务失败：{error}"));
             }
         }
-    }
-
-    /// 把错误转换为适合直接显示的文字。
-    pub(super) fn describe(error: &IntegrationError) -> String {
-        error.to_string()
     }
 }
 

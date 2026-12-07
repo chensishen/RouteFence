@@ -1,6 +1,6 @@
 //! 应用状态与业务编排（移植自 macOS 版 `AppCoordinator`）。
 
-mod coordinator;
+pub mod coordinator;
 mod protection;
 mod state;
 mod wizard;
@@ -13,5 +13,6 @@ pub use protection::{
     ProtectionInputs, ProtectionState,
 };
 
+pub use coordinator::{AddAppError, AppCoordinator};
 pub use state::{AppDetailMetrics, AppState, Banner, BannerTone, MainTab};
 pub use wizard::{WizardAdvanceError, WizardState, WizardStep};

@@ -15,6 +15,8 @@ pub const TICK_INTERVAL_MS: u64 = 500;
 /// 流量"今日"汇总的刷新间隔（毫秒）。
 const SUMMARY_REFRESH_INTERVAL_MS: u64 = 2500;
 /// 旁路巡检间隔（毫秒）。
+// 实际巡检由 `ProbeGateway` 后端按此节奏驱动，这里保留常量用于说明与后续接线。
+#[allow(dead_code)]
 const BYPASS_SCAN_INTERVAL_MS: u64 = 20_000;
 /// 提示横幅自动消失的时间（毫秒）。
 pub const NOTICE_TIMEOUT_MS: u64 = 4000;

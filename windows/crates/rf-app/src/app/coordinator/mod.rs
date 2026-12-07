@@ -10,11 +10,14 @@ use crate::integration::{Backends, IntegrationError, WatchdogContext};
 use super::state::AppState;
 
 mod apps_admin;
+
+pub use apps_admin::AddAppError;
 mod discovery;
 mod fences;
 mod guardian;
 mod polling;
-mod stats;
+mod settings_ops;
+pub mod stats;
 
 /// 应用协调器。
 pub struct AppCoordinator {
@@ -66,6 +69,7 @@ impl AppCoordinator {
         if self.state.selected_app_id.is_none() {
             self.state.selected_app_id = self.state.apps.first().map(|app| app.id.clone());
         }
+        self.load_manual_secret_flag();
         if let Ok(alerts) = self.backends.store.recent_alerts(150) {
             self.state.alerts = alerts;
         }
@@ -104,7 +108,7 @@ impl AppCoordinator {
     }
 
     /// 把设置写入持久化存储；失败时显示错误。
-    fn persist_settings(&mut self) {
+    pub fn persist_settings(&mut self) {
         if let Err(error) = self.backends.store.save_settings(&self.state.settings) {
             self.report_error("保存设置失败", &error);
         }

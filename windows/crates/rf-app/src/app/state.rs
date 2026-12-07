@@ -70,6 +70,8 @@ pub struct AppState {
     pub proxies_map: BTreeMap<String, ClashProxyInfo>,
     pub discovery_results: Vec<ClashDiscoveryResult>,
     pub last_discovery: Option<ClashDiscoveryResult>,
+    /// 是否已手动保存 Clash 控制口密钥。
+    pub has_manual_secret: bool,
 
     pub health: HealthStatus,
     pub live_vpn: LiveVPNStatus,
@@ -114,6 +116,7 @@ impl Default for AppState {
             proxies_map: BTreeMap::new(),
             discovery_results: Vec::new(),
             last_discovery: None,
+            has_manual_secret: false,
             health: HealthStatus::default(),
             live_vpn: LiveVPNStatus::default(),
             guardian_install_state: GuardianInstallState::NotInstalled,
@@ -176,7 +179,7 @@ impl AppState {
 
     /// 单个应用的状态徽章。
     pub fn badge(&self, app: &ManagedApp) -> rf_core::models::AppProtectionBadge {
-        let has_app_anomaly = self.off_route_app_ids.iter().any(|id| *id == app.id)
+        let has_app_anomaly = self.off_route_app_ids.contains(&app.id)
             || self.bypass_findings.iter().any(|finding| finding.app_id == app.id);
         app_badge(app, &self.protection().state, &self.settings, has_app_anomaly)
     }

@@ -186,7 +186,7 @@ pub fn traffic_chart(ui: &mut Ui, series: &[(String, i64, i64)], height: f32) {
     let count = series.len().max(1);
     let label_indexes = chart_label_indexes(series.len(), 8);
     let slot = plot.width() / count as f32;
-    let bar_width = (slot * 0.32).min(26.0).max(2.0);
+    let bar_width = (slot * 0.32).clamp(2.0, 26.0);
     let gap = bar_width * 0.18;
 
     for (index, (label, up, down)) in series.iter().enumerate() {

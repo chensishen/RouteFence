@@ -86,6 +86,10 @@ impl ClashGateway for StubClash {
     fn patch_files_on_disk(&mut self, _request: &PatchRequest) -> Result<(), IntegrationError> {
         Err(not_integrated("写入 Clash 规则集文件"))
     }
+
+    fn override_snippet(&mut self, _settings: &AppSettings, _rule_sets: &rf_core::rules::rule_generator::GeneratedRuleSets) -> Result<String, IntegrationError> {
+        Err(not_integrated("生成覆写片段"))
+    }
 }
 
 pub struct StubGuardian;
@@ -274,6 +278,18 @@ impl Store for StubStore {
 
     fn clear_traffic_stats(&mut self) -> Result<(), IntegrationError> {
         // TODO(integration): rf_core::storage::database
+        Ok(())
+    }
+
+    fn load_manual_secret(&mut self) -> Result<Option<String>, IntegrationError> {
+        Ok(None)
+    }
+
+    fn save_manual_secret(&mut self, _secret: &str) -> Result<(), IntegrationError> {
+        Ok(())
+    }
+
+    fn delete_manual_secret(&mut self) -> Result<(), IntegrationError> {
         Ok(())
     }
 }

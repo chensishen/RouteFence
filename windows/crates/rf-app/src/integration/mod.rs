@@ -81,6 +81,8 @@ pub struct LiveVPNStatus {
 
 /// 看门狗推送给应用的事件（对应 macOS 版 `WatchdogService` 的各个回调）。
 #[derive(Debug, Clone, PartialEq)]
+// 事件由看门狗每轮巡检批量产生、随即被消费，按值携带完整快照更直观，无需为体积装箱。
+#[allow(clippy::large_enum_variant)]
 pub enum WatchdogEvent {
     HealthUpdated(HealthStatus, LiveVPNStatus),
     BlockStateChanged { blocked: bool, reason: Option<String> },
@@ -180,6 +182,8 @@ pub trait ClashGateway: Send {
     fn apply_and_reload(&mut self, request: &PatchRequest) -> Result<bool, IntegrationError>;
     /// 仅把规则集写入磁盘（Clash 离线时使用），不触发热重载。
     fn patch_files_on_disk(&mut self, request: &PatchRequest) -> Result<(), IntegrationError>;
+    /// 生成供用户复制的覆写配置片段（flclash YAML 或 Verge Script.js）。
+    fn override_snippet(&mut self, settings: &AppSettings, rule_sets: &GeneratedRuleSets) -> Result<String, IntegrationError>;
 }
 
 /// 连接快照中的一条连接（界面与关闭连接所需的字段）。
@@ -284,6 +288,12 @@ pub trait Store: Send {
         now: i64,
     ) -> Result<Vec<HostStat>, IntegrationError>;
     fn clear_traffic_stats(&mut self) -> Result<(), IntegrationError>;
+    /// 读取手动保存的 Clash 控制口密钥。
+    fn load_manual_secret(&mut self) -> Result<Option<String>, IntegrationError>;
+    /// 保存手动密钥。
+    fn save_manual_secret(&mut self, secret: &str) -> Result<(), IntegrationError>;
+    /// 删除手动密钥。
+    fn delete_manual_secret(&mut self) -> Result<(), IntegrationError>;
 }
 
 /// 一组后端，供 [`crate::app::AppCoordinator`] 使用。

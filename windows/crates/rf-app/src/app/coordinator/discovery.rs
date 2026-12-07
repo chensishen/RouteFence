@@ -30,6 +30,8 @@ pub fn sort_proxies(mut proxies: Vec<ClashProxyInfo>) -> Vec<ClashProxyInfo> {
 }
 
 /// 探测结果对应的传输方式说明，用于"已自动读取"提示。
+// 目前仅在单元测试中使用；保留以对齐 macOS 版发现逻辑，避免与 `formatting::transport_label` 重复实现。
+#[allow(dead_code)]
 pub fn discovery_description(result: &ClashDiscoveryResult) -> String {
     let transport = if result.is_service_mode {
         "Service Socket"
@@ -42,6 +44,8 @@ pub fn discovery_description(result: &ClashDiscoveryResult) -> String {
 }
 
 /// 合并 `/proxies` 与代理集合中的节点，名称为空的条目被忽略，已有名称不被覆盖。
+// 后端 `fetch_proxies` 已返回合并后的节点，此函数仅用于单元测试保持行为对齐。
+#[allow(dead_code)]
 pub fn merge_proxies(
     base: BTreeMap<String, ClashProxyInfo>,
     extra: Vec<ClashProxyInfo>,

@@ -8,6 +8,8 @@ use rf_core::watchdog::protection_evaluator::{
     GuardianStatusView, GuardianViewState, ProtectionEvaluator,
 };
 
+// 对应 Swift 测试里带 12 个缺省参数的 `makeHealthyStatus`，参数数目与原结构保持一致。
+#[allow(clippy::too_many_arguments)]
 fn make_healthy_status(
     core_reachable: bool,
     tun_config_enabled: bool,

@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 import os
 
 /// 内置断网守护安装状态
@@ -144,6 +145,7 @@ public final class GuardianInstaller: Sendable {
         try validateSafePath(paths.embeddedDirectory)
         try validateSafePath(paths.installedDaemonPath)
         try validateSafePath(paths.installedMihomoPath)
+        try validateSafePath(paths.daemonSocketPath)
         try validateSafePath(paths.legacyLaunchDaemonPlist)
         try validateSafePath(paths.stagingParentDirectory)
 
@@ -271,15 +273,20 @@ public final class GuardianInstaller: Sendable {
         }
     }
 
-    /// 主应用 `Cmd+Q` 退出时经 IPC `shutdown` 优雅关闭守护子进程，等待洁净退出
+    /// 主应用 `Cmd+Q` 退出或更新/撤销授权时经 IPC `shutdown` 优雅关闭守护子进程，避免对 setuid(0) 子进程阻塞等待
     public func stopDaemonGracefully(
         ipcClient: any GuardianIPCControlling,
         timeoutSeconds: TimeInterval = 5.0
     ) async {
-        try? await ipcClient.shutdown()
+        let effectiveTimeout = max(0.2, timeoutSeconds)
+        let deadline = Date().addingTimeInterval(effectiveTimeout)
 
-        let deadline = Date().addingTimeInterval(max(0.2, timeoutSeconds))
+        await Self.runWithTimeout(seconds: effectiveTimeout) {
+            try? await ipcClient.shutdown()
+        }
+
         while Date() < deadline {
+            if Task.isCancelled { break }
             let stillRunning = managedProcessLock.withLock { slot -> Bool in
                 guard let process = slot else { return false }
                 if !process.isRunning {
@@ -294,7 +301,8 @@ public final class GuardianInstaller: Sendable {
             try? await Task.sleep(nanoseconds: 50_000_000) // 50ms
         }
 
-        // 超时兜底：仅终止本应用拉起的 RouteGuardDaemon 子进程本身
+        // 超时兜底：清空托管句柄以防阻塞后续拉起，best-effort 发送 SIGTERM（setuid(0) 进程可能 EPERM），
+        // 并在最多 300ms 内异步轮询退出，严禁调用阻塞的 waitUntilExit()
         let remainingProcess: Process? = managedProcessLock.withLock { slot in
             let current = slot
             slot = nil
@@ -302,7 +310,11 @@ public final class GuardianInstaller: Sendable {
         }
         if let remainingProcess, remainingProcess.isRunning {
             remainingProcess.terminate()
-            remainingProcess.waitUntilExit()
+            let terminateDeadline = Date().addingTimeInterval(0.3)
+            while remainingProcess.isRunning && Date() < terminateDeadline {
+                if Task.isCancelled { break }
+                try? await Task.sleep(nanoseconds: 50_000_000) // 50ms
+            }
         }
     }
 
@@ -311,6 +323,7 @@ public final class GuardianInstaller: Sendable {
     /// 一键撤销授权：先优雅关闭守护进程，再单次管理员授权彻底清理特权二进制、运行目录、Socket 与遗留 LaunchDaemon plist
     public func revokeAuthorization(ipcClient: (any GuardianIPCControlling)? = nil) async throws {
         try validateSafePath(paths.embeddedDirectory)
+        try validateSafePath(paths.installedDaemonPath)
         try validateSafePath(paths.guardianRuntimeDirectory)
         try validateSafePath(paths.daemonSocketPath)
         try validateSafePath(paths.legacyLaunchDaemonPlist)
@@ -325,6 +338,60 @@ public final class GuardianInstaller: Sendable {
 
     // MARK: - Script Builders & Hashing
 
+    /// 精确停止仍在运行的旧版 `RouteGuardDaemon` 进程（仅匹配 `paths.installedDaemonPath`）并清理残留 Unix Socket
+    internal func stopInstalledDaemonSnippet() -> String {
+        let qInstalledDaemon = Self.shellQuote(paths.installedDaemonPath)
+        let qSocketPath = Self.shellQuote(paths.daemonSocketPath)
+
+        return [
+            "RG_TARGET_DAEMON=\(qInstalledDaemon)",
+            "RG_DAEMON_PIDS=$(/bin/ps -axo pid=,args= | RG_TARGET=\"$RG_TARGET_DAEMON\" /usr/bin/awk '",
+            "{",
+            "  line = $0",
+            "  sub(/^[[:space:]]+/, \"\", line)",
+            "  if (match(line, /^[0-9]+[[:space:]]+/)) {",
+            "    pid = substr(line, 1, RLENGTH)",
+            "    sub(/[[:space:]]+$/, \"\", pid)",
+            "    cmd = substr(line, RLENGTH + 1)",
+            "    t = ENVIRON[\"RG_TARGET\"]",
+            "    tlen = length(t)",
+            "    if (substr(cmd, 1, tlen) == t) {",
+            "      nextChar = substr(cmd, tlen + 1, 1)",
+            "      if (nextChar == \"\" || nextChar == \" \") {",
+            "        print pid",
+            "      }",
+            "    }",
+            "  }",
+            "}' || true)",
+            "if [ -n \"$RG_DAEMON_PIDS\" ]; then",
+            "  for pid in $RG_DAEMON_PIDS; do",
+            "    /bin/kill -TERM \"$pid\" 2>/dev/null || true",
+            "  done",
+            "  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do",
+            "    STILL_ALIVE=0",
+            "    for pid in $RG_DAEMON_PIDS; do",
+            "      if /bin/kill -0 \"$pid\" 2>/dev/null; then",
+            "        STILL_ALIVE=1",
+            "        break",
+            "      fi",
+            "    done",
+            "    if [ \"$STILL_ALIVE\" -eq 0 ]; then",
+            "      break",
+            "    fi",
+            "    /bin/sleep 0.1",
+            "  done",
+            "  for pid in $RG_DAEMON_PIDS; do",
+            "    if /bin/kill -0 \"$pid\" 2>/dev/null; then",
+            "      /bin/kill -KILL \"$pid\" 2>/dev/null || true",
+            "    fi",
+            "  done",
+            "fi",
+            "if [ -S \(qSocketPath) ]; then",
+            "  /bin/rm -f \(qSocketPath)",
+            "fi"
+        ].joined(separator: "\n")
+    }
+
     internal func buildInstallShellScript(
         stagedDaemonPath: String,
         daemonSHA256: String,
@@ -338,6 +405,8 @@ public final class GuardianInstaller: Sendable {
 
         var lines: [String] = [
             "set -euo pipefail",
+            // 先停止旧版 root RouteGuardDaemon 并清理残留 socket，防止覆盖后新守护 flock(daemon.lock) 冲突
+            stopInstalledDaemonSnippet(),
             // 复验暂存二进制 SHA-256，防止 TOCTOU 篡改
             "ACTUAL_DAEMON_HASH=$(/usr/bin/shasum -a 256 \(qStagedDaemon) | /usr/bin/awk '{print $1}')",
             "[ \"$ACTUAL_DAEMON_HASH\" = \(Self.shellQuote(daemonSHA256)) ]",
@@ -385,6 +454,7 @@ public final class GuardianInstaller: Sendable {
 
         let lines: [String] = [
             "set -euo pipefail",
+            stopInstalledDaemonSnippet(),
             "if [ -f \(qLegacyPlist) ]; then",
             "  /bin/launchctl bootout system \(qLegacyPlist) 2>/dev/null || true",
             "  /bin/rm -f \(qLegacyPlist)",
@@ -412,12 +482,59 @@ public final class GuardianInstaller: Sendable {
     }
 
     public static func defaultOSAScriptRunner(_ shellScript: String) throws {
-        let escapedForAppleScript = shellScript
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: "\\n")
+        let tempScriptPath = "/tmp/routeguard-admin-\(UUID().uuidString).sh"
+        let fd = Darwin.open(
+            tempScriptPath,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            mode_t(0o700)
+        )
+        guard fd >= 0 else {
+            let code = errno
+            throw GuardianInstallerError.authorizationCancelledOrFailed(
+                "创建临时提权脚本失败（errno=\(code): \(String(cString: strerror(code)))）"
+            )
+        }
 
-        let appleScript = "do shell script \"\(escapedForAppleScript)\" with administrator privileges"
+        var fdClosed = false
+        defer {
+            if !fdClosed {
+                _ = Darwin.close(fd)
+            }
+            _ = Darwin.unlink(tempScriptPath)
+        }
+
+        let normalizedScript = shellScript.hasSuffix("\n") ? shellScript : shellScript + "\n"
+        let scriptData = Data(normalizedScript.utf8)
+        try scriptData.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else { return }
+            var totalWritten = 0
+            while totalWritten < rawBuffer.count {
+                let written = Darwin.write(
+                    fd,
+                    baseAddress.advanced(by: totalWritten),
+                    rawBuffer.count - totalWritten
+                )
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    let code = errno
+                    throw GuardianInstallerError.authorizationCancelledOrFailed(
+                        "写入临时提权脚本失败（errno=\(code): \(String(cString: strerror(code)))）"
+                    )
+                }
+                totalWritten += written
+            }
+        }
+
+        if Darwin.close(fd) != 0 {
+            let code = errno
+            fdClosed = true
+            throw GuardianInstallerError.authorizationCancelledOrFailed(
+                "关闭临时提权脚本失败（errno=\(code): \(String(cString: strerror(code)))）"
+            )
+        }
+        fdClosed = true
+
+        let appleScript = "do shell script \"/bin/bash \" & quoted form of \"\(tempScriptPath)\" with administrator privileges with prompt \"RouteFence 需要管理员权限以安装或更新内置围栏守护组件\""
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -439,9 +556,42 @@ public final class GuardianInstaller: Sendable {
         guard process.terminationStatus == 0 else {
             let message = String(decoding: errData, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            if message.contains("-128") {
+                throw GuardianInstallerError.authorizationCancelledOrFailed("用户取消授权：\(message)")
+            }
             throw GuardianInstallerError.authorizationCancelledOrFailed(
                 message.isEmpty ? "退出码 \(process.terminationStatus)" : message
             )
+        }
+    }
+
+    private static func runWithTimeout(
+        seconds: TimeInterval,
+        operation: @escaping @Sendable () async -> Void
+    ) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let resumeOnce: @Sendable () -> Void = {
+                let shouldResume = resumed.withLock { flag -> Bool in
+                    if flag { return false }
+                    flag = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume()
+                }
+            }
+
+            let opTask = Task {
+                await operation()
+                resumeOnce()
+            }
+            Task {
+                let ns = UInt64(max(0, seconds) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: ns)
+                opTask.cancel()
+                resumeOnce()
+            }
         }
     }
 

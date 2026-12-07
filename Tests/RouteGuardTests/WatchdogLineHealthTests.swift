@@ -166,6 +166,48 @@ private actor MockGuardianIPC: GuardianIPCControlling {
     }
 }
 
+private actor FailingShutdownGuardianIPC: GuardianIPCControlling {
+    func syncConfig(_ config: GuardianConfig) async throws -> GuardianStatus {
+        GuardianStatus(state: .yieldedToVPN)
+    }
+
+    func fetchStatus() async throws -> GuardianStatus {
+        GuardianStatus(state: .yieldedToVPN)
+    }
+
+    func flushDNS() async throws -> GuardianStatus? {
+        GuardianStatus(state: .yieldedToVPN)
+    }
+
+    func shutdown() async throws {
+        throw GuardianIPCError.connectFailed(ENOENT, "socket missing")
+    }
+}
+
+private actor HangingShutdownGuardianIPC: GuardianIPCControlling {
+    let sleepNanoseconds: UInt64
+
+    init(sleepNanoseconds: UInt64 = 5_000_000_000) {
+        self.sleepNanoseconds = sleepNanoseconds
+    }
+
+    func syncConfig(_ config: GuardianConfig) async throws -> GuardianStatus {
+        GuardianStatus(state: .yieldedToVPN)
+    }
+
+    func fetchStatus() async throws -> GuardianStatus {
+        GuardianStatus(state: .yieldedToVPN)
+    }
+
+    func flushDNS() async throws -> GuardianStatus? {
+        GuardianStatus(state: .yieldedToVPN)
+    }
+
+    func shutdown() async throws {
+        try? await Task.sleep(nanoseconds: sleepNanoseconds)
+    }
+}
+
 // MARK: - Test Suite
 
 @Suite("Watchdog, CoreProcessMonitor, ProcessController & Guardian IPC/Installer Tests")
@@ -1296,5 +1338,188 @@ struct WatchdogLineHealthTests {
         #expect(revokeScript.contains(paths.guardianRuntimeDirectory))
         #expect(revokeScript.contains(paths.daemonSocketPath))
         #expect(revokeScript.contains(paths.legacyLaunchDaemonPlist))
+    }
+
+    @Test("W10A: buildInstallShellScript & buildRevokeShellScript stop exact-path daemon, clean stale socket, verify SHA-256 & 04750, and install zero LaunchDaemons")
+    func guardianInstallerScriptsStopExactDaemonAndCleanSocket() throws {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: "/tmp/rg-w10a-scripts-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let embeddedDir = root.appendingPathComponent("Application Support/RouteGuard/embedded", isDirectory: true)
+        let installedDaemonPath = embeddedDir.appendingPathComponent("RouteGuardDaemon").path
+        let installedMihomoPath = embeddedDir.appendingPathComponent("mihomo").path
+        let socketPath = root.appendingPathComponent("routeguard-daemon.sock").path
+        let runtimeDir = root.appendingPathComponent("guardian-run").path
+        let legacyPlist = root.appendingPathComponent("com.routeguard.daemon.plist").path
+
+        let paths = GuardianInstaller.Paths(
+            embeddedDirectory: embeddedDir.path,
+            installedDaemonPath: installedDaemonPath,
+            installedMihomoPath: installedMihomoPath,
+            daemonSocketPath: socketPath,
+            guardianRuntimeDirectory: runtimeDir,
+            legacyLaunchDaemonPlist: legacyPlist,
+            stagingParentDirectory: root.path
+        )
+        let installer = GuardianInstaller(paths: paths)
+
+        let installScript = installer.buildInstallShellScript(
+            stagedDaemonPath: "/tmp/staged/RouteGuardDaemon",
+            daemonSHA256: String(repeating: "a", count: 64),
+            stagedMihomo: (path: "/tmp/staged/mihomo", sha256: String(repeating: "b", count: 64))
+        )
+        let revokeScript = installer.buildRevokeShellScript()
+
+        // Install script checks
+        #expect(installScript.hasPrefix("set -euo pipefail\n"))
+        #expect(installScript.contains("/bin/ps -axo pid=,args="))
+        #expect(installScript.contains("/usr/bin/awk"))
+        #expect(installScript.contains("/bin/kill -TERM"))
+        #expect(installScript.contains("/bin/kill -KILL"))
+        #expect(installScript.contains("[ -S '\(socketPath)' ]"))
+        #expect(installScript.contains("/bin/rm -f '\(socketPath)'"))
+        #expect(installScript.contains("shasum -a 256"))
+        #expect(installScript.contains("chown root:admin"))
+        #expect(installScript.contains("chmod 04750"))
+        #expect(installScript.contains("chmod 0750"))
+        #expect(installScript.contains("/bin/mv -f"))
+        #expect(installScript.contains("com.routeguard.daemon.plist"))
+        #expect(!installScript.contains("launchctl bootstrap"))
+        #expect(!installScript.contains("launchctl load"))
+        #expect(!installScript.contains("KeepAlive"))
+
+        // Cleanup must run BEFORE copying/moving new binaries
+        let psRangeInstall = try #require(installScript.range(of: "/bin/ps -axo pid=,args="))
+        let cpRangeInstall = try #require(installScript.range(of: "/bin/cp -f"))
+        let mvRangeInstall = try #require(installScript.range(of: "/bin/mv -f"))
+        #expect(psRangeInstall.lowerBound < cpRangeInstall.lowerBound)
+        #expect(psRangeInstall.lowerBound < mvRangeInstall.lowerBound)
+
+        // Revoke script checks
+        #expect(revokeScript.hasPrefix("set -euo pipefail\n"))
+        #expect(revokeScript.contains("/bin/ps -axo pid=,args="))
+        #expect(revokeScript.contains("/bin/kill -TERM"))
+        #expect(revokeScript.contains("/bin/kill -KILL"))
+        #expect(revokeScript.contains("[ -S '\(socketPath)' ]"))
+        #expect(revokeScript.contains("com.routeguard.daemon.plist"))
+        #expect(!revokeScript.contains("launchctl bootstrap"))
+        #expect(!revokeScript.contains("launchctl load"))
+
+        let psRangeRevoke = try #require(revokeScript.range(of: "/bin/ps -axo pid=,args="))
+        let rmDirRangeRevoke = try #require(revokeScript.range(of: "/bin/rm -rf"))
+        #expect(psRangeRevoke.lowerBound < rmDirRangeRevoke.lowerBound)
+
+        // Create a real AF_UNIX socket and verify stopInstalledDaemonSnippet removes it cleanly under /bin/bash
+        let sockFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(sockFD >= 0)
+        defer { _ = Darwin.close(sockFD) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let sockBytes = Array(socketPath.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buffer in
+            buffer.initializeMemory(as: UInt8.self, repeating: 0)
+            for (i, b) in sockBytes.enumerated() { buffer[i] = b }
+        }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(sockFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindRC == 0)
+        #expect(fm.fileExists(atPath: socketPath))
+
+        let snippet = "set -euo pipefail\n" + installer.stopInstalledDaemonSnippet()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = ["-c", snippet]
+        try proc.run()
+        proc.waitUntilExit()
+        #expect(proc.terminationStatus == 0)
+        #expect(!fm.fileExists(atPath: socketPath))
+
+        // Verify the embedded awk matcher matches ONLY exact paths (even with spaces), never prefix-similar or grep processes
+        let snippetLines = installer.stopInstalledDaemonSnippet()
+        let awkScriptStart = try #require(snippetLines.range(of: "RG_TARGET=\"$RG_TARGET_DAEMON\" /usr/bin/awk '"))
+        let awkScriptEnd = try #require(snippetLines.range(of: "' || true)", range: awkScriptStart.upperBound..<snippetLines.endIndex))
+        let awkBody = String(snippetLines[awkScriptStart.upperBound..<awkScriptEnd.lowerBound])
+
+        let fakePS = """
+          1001 \(installedDaemonPath) --embedded --parent-pid 99
+          1002 \(installedDaemonPath)
+          1003 \(installedDaemonPath)Helper --flag
+          1004 /usr/bin/grep \(installedDaemonPath)
+        """
+        let awkProc = Process()
+        awkProc.executableURL = URL(fileURLWithPath: "/usr/bin/awk")
+        awkProc.arguments = [awkBody]
+        var env = ProcessInfo.processInfo.environment
+        env["RG_TARGET"] = installedDaemonPath
+        awkProc.environment = env
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        awkProc.standardInput = inPipe
+        awkProc.standardOutput = outPipe
+        try awkProc.run()
+        try inPipe.fileHandleForWriting.write(contentsOf: Data(fakePS.utf8))
+        try inPipe.fileHandleForWriting.close()
+        let awkOut = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        awkProc.waitUntilExit()
+        #expect(awkProc.terminationStatus == 0)
+        let matchedPIDs = awkOut.split(whereSeparator: \.isNewline).map(String.init)
+        #expect(matchedPIDs == ["1001", "1002"])
+    }
+
+    @Test("W10A: stopDaemonGracefully returns within bounded time when IPC shutdown throws/hangs and child ignores SIGTERM")
+    func stopDaemonGracefullyDoesNotDeadlockOnSetuidOrHangingShutdown() async throws {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: "/tmp/rg-w10a-stop-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let daemonPath = root.appendingPathComponent("RouteGuardDaemon").path
+        let stubScript = "#!/bin/sh\ntrap '' TERM\n/bin/sleep 30\n"
+        try Data(stubScript.utf8).write(to: URL(fileURLWithPath: daemonPath))
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: daemonPath)
+
+        let paths = GuardianInstaller.Paths(
+            embeddedDirectory: root.path,
+            installedDaemonPath: daemonPath,
+            installedMihomoPath: root.appendingPathComponent("mihomo").path,
+            daemonSocketPath: root.appendingPathComponent("rg.sock").path,
+            guardianRuntimeDirectory: root.appendingPathComponent("run").path,
+            legacyLaunchDaemonPlist: root.appendingPathComponent("legacy.plist").path,
+            stagingParentDirectory: root.path
+        )
+        let installer = GuardianInstaller(paths: paths)
+
+        // Case 1: IPC shutdown throws AND child ignores SIGTERM (simulating UID 501 -> setuid(0) EPERM)
+        let pid1 = try #require(try installer.startDaemonIfInstalled(parentPID: getpid()))
+        defer { _ = Darwin.kill(pid1, SIGKILL) }
+        #expect(installer.runningChildPID() == pid1)
+
+        let t0 = Date()
+        await installer.stopDaemonGracefully(ipcClient: FailingShutdownGuardianIPC(), timeoutSeconds: 0.25)
+        let elapsed1 = Date().timeIntervalSince(t0)
+
+        #expect(elapsed1 < 2.0)
+        #expect(installer.runningChildPID() == nil)
+        _ = Darwin.kill(pid1, SIGKILL)
+
+        // Case 2: IPC shutdown hangs AND child ignores SIGTERM -> still bounded (no 5s+ or infinite hang)
+        let pid2 = try #require(try installer.startDaemonIfInstalled(parentPID: getpid()))
+        defer { _ = Darwin.kill(pid2, SIGKILL) }
+        #expect(installer.runningChildPID() == pid2)
+
+        let t1 = Date()
+        await installer.stopDaemonGracefully(ipcClient: HangingShutdownGuardianIPC(), timeoutSeconds: 0.25)
+        let elapsed2 = Date().timeIntervalSince(t1)
+
+        #expect(elapsed2 < 2.0)
+        #expect(installer.runningChildPID() == nil)
+        _ = Darwin.kill(pid2, SIGKILL)
     }
 }

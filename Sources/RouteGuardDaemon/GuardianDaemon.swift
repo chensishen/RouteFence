@@ -81,6 +81,7 @@ private final class BoundedStderrBuffer: @unchecked Sendable {
 final class GuardianDaemon: @unchecked Sendable {
     private enum MihomoMode: Equatable {
         case stopped
+        case idle
         case active
     }
 
@@ -102,6 +103,7 @@ final class GuardianDaemon: @unchecked Sendable {
     private var expectingMihomoTermination = false
     private var lastWrittenRulesContent: String?
     private var lastWrittenActiveConfigContent: String?
+    private var lastWrittenIdleConfigContent: String?
     private var lastError: String?
     private var tunActive = false
     private var routesInstalled = false
@@ -117,6 +119,7 @@ final class GuardianDaemon: @unchecked Sendable {
     private var configJSONPath: String { "\(runtimeDirectory)/guard-config.json" }
     private var managedAppsRulesPath: String { "\(runtimeDirectory)/guard-managed-apps.yaml" }
     private var activeMihomoConfigPath: String { "\(runtimeDirectory)/guard-mihomo-active.yaml" }
+    private var idleMihomoConfigPath: String { "\(runtimeDirectory)/guard-mihomo-idle.yaml" }
 
     init(
         runtimeDirectory: String = RouteGuardPaths.guardianRuntimeDirectory,
@@ -442,7 +445,7 @@ final class GuardianDaemon: @unchecked Sendable {
             lastError = error.localizedDescription
         }
 
-        // 按需更新 guard-mihomo-active.yaml
+        // 按需更新 guard-mihomo-active.yaml（内嵌 inline 规则集）与 guard-mihomo-idle.yaml
         let activeYAML = GuardianConfigGenerator.generateActiveMihomoConfig(
             config: config,
             rulesFilePath: managedAppsRulesPath,
@@ -454,6 +457,17 @@ final class GuardianDaemon: @unchecked Sendable {
                 content: activeYAML,
                 to: activeMihomoConfigPath,
                 cached: &lastWrittenActiveConfigContent
+            )
+        } catch {
+            lastError = error.localizedDescription
+        }
+
+        let idleYAML = GuardianConfigGenerator.generateIdleMihomoConfig(secret: controllerSecret)
+        do {
+            _ = try writeSecureFileIfChanged(
+                content: idleYAML,
+                to: idleMihomoConfigPath,
+                cached: &lastWrittenIdleConfigContent
             )
         } catch {
             lastError = error.localizedDescription
@@ -471,8 +485,7 @@ final class GuardianDaemon: @unchecked Sendable {
         case .yieldedToVPN:
             transitionToYieldedLocked(
                 wasBlocking: previousState == .blocking,
-                rulesChanged: rulesChanged,
-                activeConfigChanged: activeConfigChanged,
+                idleYAML: idleYAML,
                 shouldFlushDNS: decision.shouldFlushDNS
             )
 
@@ -480,6 +493,7 @@ final class GuardianDaemon: @unchecked Sendable {
             transitionToBlockingLocked(
                 trigger: trigger,
                 wasAlreadyBlocking: previousState == .blocking,
+                activeYAML: activeYAML,
                 rulesChanged: rulesChanged,
                 activeConfigChanged: activeConfigChanged,
                 shouldFlushDNS: decision.shouldFlushDNS
@@ -525,8 +539,7 @@ final class GuardianDaemon: @unchecked Sendable {
 
     private func transitionToYieldedLocked(
         wasBlocking: Bool,
-        rulesChanged: Bool,
-        activeConfigChanged: Bool,
+        idleYAML: String,
         shouldFlushDNS: Bool
     ) {
         let needsRouteCleanup = wasBlocking
@@ -544,18 +557,15 @@ final class GuardianDaemon: @unchecked Sendable {
         ipv6RoutesInstalled = false
         tunActive = false
 
-        // VPN 正常时守护 mihomo 保持 ACTIVE 热备（auto-route: false, dns.enable: false, 零内核路由指向 198.20.0.1），
-        // 确保 Clash 掉线或切换时守护 utun 已就绪、无需冷启即可毫秒级接管覆盖路由。
-        ensureHotStandbyMihomoLocked(
-            rulesChanged: rulesChanged,
-            activeConfigChanged: activeConfigChanged
-        )
+        // VPN 正常时守护 mihomo 保持 IDLE 热备（tun.enable: false，零第二 utun、零 DNS 干扰），
+        // 确保 Clash 掉线或切换时无需冷启进程即可通过 PUT /configs?force=true 毫秒级切入 ACTIVE。
+        ensureIdleStandbyMihomoLocked(idleYAML: idleYAML)
         currentState = .yieldedToVPN
         lastError = nil
         updatedAt = Date()
         publishStatusSnapshotLocked()
 
-        if shouldFlushDNS || wasBlocking {
+        if wasBlocking || shouldFlushDNS {
             routeController.flushSystemDNSCache()
         }
     }
@@ -563,6 +573,7 @@ final class GuardianDaemon: @unchecked Sendable {
     private func transitionToBlockingLocked(
         trigger: String,
         wasAlreadyBlocking: Bool,
+        activeYAML: String,
         rulesChanged: Bool,
         activeConfigChanged: Bool,
         shouldFlushDNS: Bool
@@ -570,16 +581,18 @@ final class GuardianDaemon: @unchecked Sendable {
         let mihomoAlive = mihomoProcess?.isRunning == true
         var guardianUTUN: String?
 
-        if mihomoAlive && mihomoMode == .active {
-            // 热备（.yieldedToVPN）或已在阻断态且 mihomo 存活：
-            // 优先直接复用已就绪的守护 utun (198.20.0.1)，仅在配置或规则变更时通过控制口热刷新，消除接管空窗。
+        if mihomoAlive && (mihomoMode == .idle || mihomoMode == .active) {
+            let wasIdle = (mihomoMode == .idle)
             var needsRestart = false
-            if activeConfigChanged {
-                if !reloadMihomoConfigViaController(configPath: activeMihomoConfigPath) {
-                    needsRestart = true
-                }
-            } else if rulesChanged {
-                if !refreshManagedAppsRuleProviderViaController() {
+            let needsReload = wasIdle || activeConfigChanged || rulesChanged
+
+            if needsReload {
+                if reloadMihomoPayloadViaController(yaml: activeYAML)
+                    || reloadMihomoConfigViaController(configPath: activeMihomoConfigPath) {
+                    mihomoMode = .active
+                    // 立即切断全部现有连接（包括 MATCH,DIRECT 旧连接及已停用应用的遗留状态）
+                    closeAllGuardianConnectionsViaController()
+                } else {
                     needsRestart = true
                 }
             }
@@ -590,6 +603,8 @@ final class GuardianDaemon: @unchecked Sendable {
                 guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 3.5)
             } else if let readyUTUN = routeController.findGuardianTUNInterface() {
                 guardianUTUN = readyUTUN
+            } else if needsReload {
+                guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 3.5)
             } else {
                 guardianUTUN = waitForGuardianTUNLocked(timeoutSeconds: 1.5)
                 if guardianUTUN == nil {
@@ -676,7 +691,7 @@ final class GuardianDaemon: @unchecked Sendable {
             publishStatusSnapshotLocked()
         }
 
-        if shouldFlushDNS {
+        if shouldFlushDNS || !wasAlreadyBlocking || rulesChanged {
             routeController.flushSystemDNSCache()
         }
     }
@@ -725,28 +740,34 @@ final class GuardianDaemon: @unchecked Sendable {
 
     // MARK: - Embedded mihomo Lifecycle & 401 Orphan Cleanup
 
-    /// 在 `.yieldedToVPN` 期间保持嵌入式 mihomo 以 ACTIVE 配置热备（无内核路由、零流量介入），
-    /// 并在规则或配置变动时即时热刷新，确保随时可零等待切入 `.blocking`。
-    private func ensureHotStandbyMihomoLocked(rulesChanged: Bool, activeConfigChanged: Bool) {
+    /// 在 `.yieldedToVPN` 期间保持嵌入式 mihomo 以 IDLE 配置热备（`tun.enable: false`，零第二 utun、零 DNS 干扰），
+    /// 确保随时可通过 `PUT /configs?force=true` 免冷启热切入 `.blocking`。
+    private func ensureIdleStandbyMihomoLocked(idleYAML: String) {
         guard FileManager.default.isExecutableFile(atPath: mihomoBinaryPath) else {
             stopMihomoLocked()
             return
         }
 
-        if mihomoProcess?.isRunning == true && mihomoMode == .active {
-            if activeConfigChanged {
-                if !reloadMihomoConfigViaController(configPath: activeMihomoConfigPath) {
-                    startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
-                }
-            } else if rulesChanged {
-                if !refreshManagedAppsRuleProviderViaController() {
-                    startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
-                }
-            }
+        let mihomoAlive = mihomoProcess?.isRunning == true
+        if mihomoAlive && mihomoMode == .idle {
             return
         }
 
-        startMihomoLocked(mode: .active, configPath: activeMihomoConfigPath)
+        if mihomoAlive && mihomoMode == .active {
+            suppressRouteEventsUntil = Date().addingTimeInterval(0.25)
+            closeAllGuardianConnectionsViaController()
+            if reloadMihomoPayloadViaController(yaml: idleYAML)
+                || reloadMihomoConfigViaController(configPath: idleMihomoConfigPath) {
+                mihomoMode = .idle
+                tunActive = false
+                suppressRouteEventsUntil = Date().addingTimeInterval(0.15)
+                logger.notice("Hot-reloaded embedded mihomo from active to IDLE standby")
+                return
+            }
+            logger.warning("Failed to hot-reload mihomo to IDLE; restarting in IDLE mode")
+        }
+
+        startMihomoLocked(mode: .idle, configPath: idleMihomoConfigPath)
     }
 
     private func startMihomoLocked(mode: MihomoMode, configPath: String) {
@@ -968,16 +989,36 @@ final class GuardianDaemon: @unchecked Sendable {
             if let utun = routeController.findGuardianTUNInterface() {
                 return utun
             }
-            usleep(5_000)
+            usleep(25_000)
         }
         guard mihomoProcess?.isRunning == true else { return nil }
         return routeController.findGuardianTUNInterface()
     }
 
-    private func refreshManagedAppsRuleProviderViaController() -> Bool {
+    private func reloadMihomoPayloadViaController(yaml: String) -> Bool {
+        let payload = ["payload": yaml]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            return false
+        }
         let status = sendLoopbackHTTPRequest(
             method: "PUT",
-            path: "/providers/rules/managed-apps",
+            path: "/configs?force=true",
+            secret: controllerSecret,
+            body: body
+        )
+        if status == 401 {
+            cleanupOrphanGuardianMihomoIfNeeded()
+            return false
+        }
+        guard let code = status else { return false }
+        return (200...299).contains(code)
+    }
+
+    @discardableResult
+    private func closeAllGuardianConnectionsViaController() -> Bool {
+        let status = sendLoopbackHTTPRequest(
+            method: "DELETE",
+            path: "/connections",
             secret: controllerSecret,
             body: nil
         )

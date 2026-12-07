@@ -431,9 +431,29 @@ struct GuardianTests {
         #expect(yamlNoLAN.contains("dns-hijack: []"))
         #expect(yamlNoLAN.contains("inet4-address: [\"198.20.0.1/30\"]"))
         #expect(yamlNoLAN.contains("inet6-address: [\"fdfe:dcba:9877::1/126\"]"))
-        #expect(yamlNoLAN.contains("path: '\(rulesPath)'"))
+        #expect(yamlNoLAN.contains("type: inline"))
+        #expect(yamlNoLAN.contains("behavior: classical"))
+        #expect(yamlNoLAN.contains("payload:\n"))
+        #expect(yamlNoLAN.contains("PROCESS-PATH-REGEX,^/Applications/Google Chrome\\.app(/|$)"))
+        #expect(yamlNoLAN.contains("PROCESS-NAME-REGEX,^Google Chrome( |$)"))
+        #expect(!yamlNoLAN.contains("type: file"))
+        #expect(!yamlNoLAN.contains("path: '\(rulesPath)'"))
         #expect(!yamlNoLAN.contains("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"))
         #expect(!yamlNoLAN.contains("IP-CIDR6,fc00::/7,DIRECT,no-resolve"))
+
+        // Empty enabled apps emits inline payload: []
+        let configEmpty = GuardianConfig(masterEnabled: true, allowLAN: false, apps: [])
+        let yamlEmpty = GuardianConfigGenerator.generateActiveMihomoConfig(
+            config: configEmpty,
+            rulesFilePath: rulesPath,
+            secret: secret
+        )
+        #expect(yamlEmpty.contains("type: inline"))
+        #expect(yamlEmpty.contains("payload: []"))
+
+        // Clash Verge Service Mode paths must be present in allowedClashPathPrefixes
+        #expect(GuardianRouteTable.allowedClashPathPrefixes.contains("/Library/Application Support/clash-verge-service"))
+        #expect(GuardianRouteTable.allowedClashPathPrefixes.contains("/Library/PrivilegedHelperTools/io.github.clash-verge-rev.clash-verge-rev.service.bundle"))
 
         // With allowLAN = true, verify strict rule ordering:
         // 1. Clash allow -> 2. LAN bypass -> 3. RULE-SET,managed-apps,REJECT -> 4. 198.18.0.0/15 REJECT -> 5. MATCH,DIRECT
@@ -450,6 +470,8 @@ struct GuardianTests {
         let ruleLines = Array(lines[(rulesStart! + 1)...]).filter { $0.trimmingCharacters(in: .whitespaces).hasPrefix("- ") }
 
         let idxFlClashPath = ruleLines.firstIndex { $0.contains("PROCESS-PATH-REGEX") && $0.contains("FlClash") && $0.contains(",DIRECT") }
+        let idxVergeServiceSupport = ruleLines.firstIndex { $0.contains("PROCESS-PATH-REGEX") && $0.contains("/Library/Application Support/clash-verge-service") && $0.contains(",DIRECT") }
+        let idxVergeServiceBundle = ruleLines.firstIndex { $0.contains("PROCESS-PATH-REGEX") && $0.contains("/Library/PrivilegedHelperTools/io\\.github\\.clash-verge-rev\\.clash-verge-rev\\.service\\.bundle") && $0.contains(",DIRECT") }
         let idxVergeName = ruleLines.firstIndex { $0.contains("PROCESS-NAME,verge-mihomo,DIRECT") }
         let idxLANv4 = ruleLines.firstIndex { $0.contains("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve") }
         let idxLANv6 = ruleLines.firstIndex { $0.contains("IP-CIDR6,fe80::/10,DIRECT,no-resolve") }
@@ -458,6 +480,8 @@ struct GuardianTests {
         let idxMatchDirect = ruleLines.firstIndex { $0.contains("MATCH,DIRECT") }
 
         #expect(idxFlClashPath != nil)
+        #expect(idxVergeServiceSupport != nil)
+        #expect(idxVergeServiceBundle != nil)
         #expect(idxVergeName != nil)
         #expect(idxLANv4 != nil)
         #expect(idxLANv6 != nil)
@@ -466,6 +490,8 @@ struct GuardianTests {
         #expect(idxMatchDirect != nil)
 
         #expect(idxFlClashPath! < idxLANv4!)
+        #expect(idxVergeServiceSupport! < idxManagedReject!)
+        #expect(idxVergeServiceBundle! < idxManagedReject!)
         #expect(idxVergeName! < idxLANv4!)
         #expect(idxLANv4! < idxLANv6!)
         #expect(idxLANv6! < idxManagedReject!)

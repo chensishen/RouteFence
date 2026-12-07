@@ -39,13 +39,12 @@ public enum GuardianConfigGenerator: Sendable {
         return "'\(escaped)'"
     }
 
-    /// 生成 `guard-managed-apps.yaml`：
-    /// 为每个已启用围栏内应用同时生成 `PROCESS-PATH-REGEX`（主路径与扩展路径）和 `PROCESS-NAME-REGEX`（与 K1 口径一致）
-    public static func generateManagedAppsRulesYAML(config: GuardianConfig) -> String {
+    /// 提取已启用围栏内应用的双模态规则条目（PROCESS-PATH-REGEX + PROCESS-NAME-REGEX，与 K1 口径一致）
+    private static func managedAppsRuleEntries(config: GuardianConfig) -> [String] {
         let sanitized = config.sanitized()
         let enabledApps = sanitized.enabledApps
         guard !enabledApps.isEmpty else {
-            return "payload: []\n"
+            return []
         }
 
         var entries: [String] = []
@@ -75,6 +74,13 @@ public enum GuardianConfigGenerator: Sendable {
             }
         }
 
+        return entries
+    }
+
+    /// 生成 `guard-managed-apps.yaml`：
+    /// 为每个已启用围栏内应用同时生成 `PROCESS-PATH-REGEX`（主路径与扩展路径）和 `PROCESS-NAME-REGEX`（与 K1 口径一致）
+    public static func generateManagedAppsRulesYAML(config: GuardianConfig) -> String {
+        let entries = managedAppsRuleEntries(config: config)
         guard !entries.isEmpty else {
             return "payload: []\n"
         }
@@ -89,13 +95,16 @@ public enum GuardianConfigGenerator: Sendable {
     /// 生成 `guard-mihomo-active.yaml`（Section 6.5）：
     /// - 独立 gvisor TUN (`198.20.0.1/30` / `fdfe:dcba:9877::1/126`)，`auto-route: false`
     /// - 显式关闭 DNS 劫持（`dns.enable: false`, `dns.fake-ip-range: "198.20.0.1/16"`, `tun.dns-mode: disabled`, `tun.dns-hijack: []`）
+    /// - 内嵌 `type: inline` 规则集，确保 `PUT /configs?force=true {"payload": ...}` 100% 原子生效
     /// - 严格规则顺序：放行 Clash/Verge -> (可选放行局域网) -> `RULE-SET,managed-apps,REJECT` -> `198.18.0.0/15 REJECT` -> `MATCH,DIRECT`
     public static func generateActiveMihomoConfig(
         config: GuardianConfig,
         rulesFilePath: String,
         secret: String
     ) -> String {
+        _ = rulesFilePath
         let sanitized = config.sanitized()
+        let managedEntries = managedAppsRuleEntries(config: sanitized)
         let controller = "\(GuardianRouteTable.guardianControllerHost):\(GuardianRouteTable.guardianControllerPort)"
 
         var lines: [String] = [
@@ -123,12 +132,21 @@ public enum GuardianConfigGenerator: Sendable {
             "",
             "rule-providers:",
             "  managed-apps:",
-            "    type: file",
-            "    behavior: classical",
-            "    path: \(yamlSingleQuoted(rulesFilePath))",
-            "",
-            "rules:"
+            "    type: inline",
+            "    behavior: classical"
         ]
+
+        if managedEntries.isEmpty {
+            lines.append("    payload: []")
+        } else {
+            lines.append("    payload:")
+            for entry in managedEntries {
+                lines.append("      - \(yamlSingleQuoted(entry))")
+            }
+        }
+
+        lines.append("")
+        lines.append("rules:")
 
         // 1. Allow FlClash / Clash Verge & Service Helpers -> DIRECT
         for prefix in GuardianRouteTable.allowedClashPathPrefixes {

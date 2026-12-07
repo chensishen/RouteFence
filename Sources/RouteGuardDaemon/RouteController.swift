@@ -256,49 +256,31 @@ final class RouteController: @unchecked Sendable {
             var diagnostics: [String] = []
         }
 
-        // 1. 优先并发安装全部 IPv4 拆分覆盖路由，最小化无保护接管空窗
-        let v4Lock = OSAllocatedUnfairLock(initialState: BatchResult())
-        DispatchQueue.concurrentPerform(iterations: safeIPv4CIDRs.count) { index in
-            let cidr = safeIPv4CIDRs[index]
-            let result = self.addOrReplaceRoute(
-                cidr: cidr,
-                interfaceName: interfaceName,
-                isIPv6: false,
-                preferChangeFirst: preferChangeFirst
-            )
-            v4Lock.withLock { state in
-                if result.ok {
-                    state.installed.insert(cidr)
-                } else {
-                    state.failed.append(cidr)
-                    if let detail = result.errorDetail {
-                        state.diagnostics.append(detail)
-                    }
-                }
-            }
-        }
-        let v4Batch = v4Lock.withLock { $0 }
-        let newlyInstalledV4 = v4Batch.installed
-        var failedV4 = v4Batch.failed.sorted()
-        var diagnosticsV4 = v4Batch.diagnostics.sorted()
+        // 1. 优先单次 /bin/sh -c 批量安装全部 IPv4 拆分覆盖路由（~20ms），失败时回退逐条安装收集精确诊断
+        var newlyInstalledV4: Set<String> = []
+        var failedV4: [String] = []
+        var diagnosticsV4: [String] = []
 
-        // 2. 全部 IPv4 覆盖路由落盘后，再检测宿主机非 TUN IPv6 默认路由并并发安装 IPv6 覆盖路由
-        let shouldInstallV6 = hasNonTUNIPv6DefaultRoute()
-        var newlyInstalledV6: Set<String> = []
-        var failedV6: [String] = []
-        var diagnosticsV6: [String] = []
-        if shouldInstallV6 {
-            let safeIPv6CIDRs = GuardianRouteTable.ipv6OverrideCIDRs.filter { isSafeOverrideCIDR($0, isIPv6: true) }
-            let v6Lock = OSAllocatedUnfairLock(initialState: BatchResult())
-            DispatchQueue.concurrentPerform(iterations: safeIPv6CIDRs.count) { index in
-                let cidr = safeIPv6CIDRs[index]
+        if !safeIPv4CIDRs.isEmpty,
+           installOverrideRoutesBatch(
+               cidrs: safeIPv4CIDRs,
+               interfaceName: interfaceName,
+               isIPv6: false,
+               preferChangeFirst: preferChangeFirst
+           ),
+           areIPv4OverrideRoutesIntact(interfaceName: interfaceName) {
+            newlyInstalledV4 = Set(safeIPv4CIDRs)
+        } else {
+            let v4Lock = OSAllocatedUnfairLock(initialState: BatchResult())
+            DispatchQueue.concurrentPerform(iterations: safeIPv4CIDRs.count) { index in
+                let cidr = safeIPv4CIDRs[index]
                 let result = self.addOrReplaceRoute(
                     cidr: cidr,
                     interfaceName: interfaceName,
-                    isIPv6: true,
+                    isIPv6: false,
                     preferChangeFirst: preferChangeFirst
                 )
-                v6Lock.withLock { state in
+                v4Lock.withLock { state in
                     if result.ok {
                         state.installed.insert(cidr)
                     } else {
@@ -309,10 +291,53 @@ final class RouteController: @unchecked Sendable {
                     }
                 }
             }
-            let v6Batch = v6Lock.withLock { $0 }
-            newlyInstalledV6 = v6Batch.installed
-            failedV6 = v6Batch.failed.sorted()
-            diagnosticsV6 = v6Batch.diagnostics.sorted()
+            let v4Batch = v4Lock.withLock { $0 }
+            newlyInstalledV4 = v4Batch.installed
+            failedV4 = v4Batch.failed.sorted()
+            diagnosticsV4 = v4Batch.diagnostics.sorted()
+        }
+
+        // 2. 全部 IPv4 覆盖路由落盘后，再检测宿主机非 TUN IPv6 默认路由并批量安装 IPv6 覆盖路由
+        let shouldInstallV6 = hasNonTUNIPv6DefaultRoute()
+        var newlyInstalledV6: Set<String> = []
+        var failedV6: [String] = []
+        var diagnosticsV6: [String] = []
+        if shouldInstallV6 {
+            let safeIPv6CIDRs = GuardianRouteTable.ipv6OverrideCIDRs.filter { isSafeOverrideCIDR($0, isIPv6: true) }
+            if !safeIPv6CIDRs.isEmpty,
+               installOverrideRoutesBatch(
+                   cidrs: safeIPv6CIDRs,
+                   interfaceName: interfaceName,
+                   isIPv6: true,
+                   preferChangeFirst: preferChangeFirst
+               ) {
+                newlyInstalledV6 = Set(safeIPv6CIDRs)
+            } else {
+                let v6Lock = OSAllocatedUnfairLock(initialState: BatchResult())
+                DispatchQueue.concurrentPerform(iterations: safeIPv6CIDRs.count) { index in
+                    let cidr = safeIPv6CIDRs[index]
+                    let result = self.addOrReplaceRoute(
+                        cidr: cidr,
+                        interfaceName: interfaceName,
+                        isIPv6: true,
+                        preferChangeFirst: preferChangeFirst
+                    )
+                    v6Lock.withLock { state in
+                        if result.ok {
+                            state.installed.insert(cidr)
+                        } else {
+                            state.failed.append(cidr)
+                            if let detail = result.errorDetail {
+                                state.diagnostics.append(detail)
+                            }
+                        }
+                    }
+                }
+                let v6Batch = v6Lock.withLock { $0 }
+                newlyInstalledV6 = v6Batch.installed
+                failedV6 = v6Batch.failed.sorted()
+                diagnosticsV6 = v6Batch.diagnostics.sorted()
+            }
         } else {
             // 若此前安装过 IPv6 覆盖路由而当前已无非 TUN IPv6 默认路由，清理之
             removeIPv6RoutesOnly()
@@ -367,6 +392,10 @@ final class RouteController: @unchecked Sendable {
             v4ToRemove.map { ($0, false) } + v6ToRemove.map { ($0, true) }
         guard !deleteOps.isEmpty else { return }
 
+        if deleteRoutesBatch(ops: deleteOps) {
+            return
+        }
+
         DispatchQueue.concurrentPerform(iterations: deleteOps.count) { index in
             let op = deleteOps[index]
             let args: [String] = op.isIPv6
@@ -397,9 +426,63 @@ final class RouteController: @unchecked Sendable {
         lock.unlock()
 
         guard !v6ToRemove.isEmpty else { return }
+        if deleteRoutesBatch(ops: v6ToRemove.map { ($0, true) }) {
+            return
+        }
         DispatchQueue.concurrentPerform(iterations: v6ToRemove.count) { index in
             _ = self.runCommand(executable: "/sbin/route", arguments: ["-n", "delete", "-inet6", "-net", v6ToRemove[index]])
         }
+    }
+
+    private func isValidInterfaceName(_ interfaceName: String) -> Bool {
+        !interfaceName.isEmpty
+            && interfaceName.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+    }
+
+    private func isValidCIDRToken(_ cidr: String) -> Bool {
+        let allowed = CharacterSet(charactersIn: "0123456789abcdefABCDEF.:/")
+        return !cidr.isEmpty && cidr.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    private func installOverrideRoutesBatch(
+        cidrs: [String],
+        interfaceName: String,
+        isIPv6: Bool,
+        preferChangeFirst: Bool
+    ) -> Bool {
+        guard !cidrs.isEmpty,
+              isValidInterfaceName(interfaceName),
+              cidrs.allSatisfy(isValidCIDRToken) else {
+            return false
+        }
+
+        let familyFlag = isIPv6 ? "-inet6 " : ""
+        var scriptLines: [String] = ["rc=0"]
+        for cidr in cidrs {
+            let addCmd = "/sbin/route -n add \(familyFlag)-net '\(cidr)' -interface '\(interfaceName)' >/dev/null 2>&1"
+            let changeCmd = "/sbin/route -n change \(familyFlag)-net '\(cidr)' -interface '\(interfaceName)' >/dev/null 2>&1"
+            let delCmd = "/sbin/route -n delete \(familyFlag)-net '\(cidr)' >/dev/null 2>&1"
+            if preferChangeFirst {
+                scriptLines.append("\(changeCmd) || \(addCmd) || { \(delCmd); \(addCmd); } || rc=1")
+            } else {
+                scriptLines.append("\(addCmd) || \(changeCmd) || { \(delCmd); \(addCmd); } || rc=1")
+            }
+        }
+        scriptLines.append("exit $rc")
+
+        return runCommand(executable: "/bin/sh", arguments: ["-c", scriptLines.joined(separator: "\n")]) == 0
+    }
+
+    private func deleteRoutesBatch(ops: [(cidr: String, isIPv6: Bool)]) -> Bool {
+        guard !ops.isEmpty, ops.allSatisfy({ isValidCIDRToken($0.cidr) }) else {
+            return false
+        }
+
+        let scriptLines = ops.map { op -> String in
+            let familyFlag = op.isIPv6 ? "-inet6 " : ""
+            return "/sbin/route -n delete \(familyFlag)-net '\(op.cidr)' >/dev/null 2>&1 || true"
+        }
+        return runCommand(executable: "/bin/sh", arguments: ["-c", scriptLines.joined(separator: "\n")]) == 0
     }
 
     private func isSafeOverrideCIDR(_ cidr: String, isIPv6: Bool) -> Bool {

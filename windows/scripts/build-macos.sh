@@ -25,8 +25,21 @@ if ! rustup target list --installed 2>/dev/null | grep -qx "${TRIPLE}"; then
     exit 1
 fi
 
-echo "==> 编译（Release）：rf-app / rf-daemon / rf-probe"
-cargo build --release --target "${TRIPLE}" -p rf-app -p rf-daemon -p rf-probe
+echo "==> 编译（Release）：rf-app"
+cargo build --release --target "${TRIPLE}" -p rf-app
+
+# 定位 build.rs 为守护 / 探针生成的资源对象（本包的 bin 由 cargo 自动注入，其余两个在此注入）。
+BUILD_BASE="${WINDOWS_DIR}/target/${TRIPLE}/release/build"
+DAEMON_RES="$(find "${BUILD_BASE}" -path '*/rf-app-*/out/rf_daemon_resources.o' | head -1)"
+PROBE_RES="$(find "${BUILD_BASE}" -path '*/rf-app-*/out/rf_probe_resources.o' | head -1)"
+if [ -z "${DAEMON_RES}" ] || [ -z "${PROBE_RES}" ]; then
+    echo "未找到守护 / 探针的资源对象，无法注入图标与版本信息" >&2
+    exit 1
+fi
+
+echo "==> 编译（Release）：rf-daemon / rf-probe（注入图标与版本信息）"
+cargo rustc --release --target "${TRIPLE}" -p rf-daemon -- -C "link-arg=${DAEMON_RES}"
+cargo rustc --release --target "${TRIPLE}" -p rf-probe -- -C "link-arg=${PROBE_RES}"
 
 mkdir -p "${DIST_DIR}"
 rm -f "${DIST_DIR}/RouteFence.exe" \
@@ -40,8 +53,9 @@ cp "${TARGET_DIR}/RouteFence.exe" "${DIST_DIR}/RouteFence.exe"
 cp "${TARGET_DIR}/rf-daemon.exe" "${DIST_DIR}/rf-daemon.exe"
 cp "${TARGET_DIR}/rf-probe.exe" "${DIST_DIR}/rf-probe.exe"
 
-echo "==> 校验 RouteFence.exe 内嵌资源（图标 / 版本）"
-python3 -I - "${DIST_DIR}/RouteFence.exe" <<'PY'
+echo "==> 校验三个可执行文件内嵌资源（图标 / 版本）"
+for exe in RouteFence.exe rf-daemon.exe rf-probe.exe; do
+python3 -I - "${DIST_DIR}/${exe}" <<'PY'
 import struct
 import sys
 
@@ -95,6 +109,7 @@ if missing:
     sys.exit("缺少资源类型：" + ", ".join(missing))
 print("资源检查通过：图标（RT_ICON / RT_GROUP_ICON）与版本信息（RT_VERSION）均已内嵌。")
 PY
+done
 
 echo "==> 生成 SHA256SUMS"
 (

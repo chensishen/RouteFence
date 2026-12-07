@@ -19,6 +19,9 @@ const RT_GROUP_ICON: u32 = 14;
 const RT_VERSION: u32 = 16;
 const LANG_EN_US: u32 = 1033;
 
+/// 与 Cargo 工作区版本保持一致的文件版本号。
+const VERSION: &str = "0.2.0";
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -36,18 +39,30 @@ fn main() {
 
     let icon_png = encode_icon_png(&png);
     let group_icon = build_group_icon(icon_png.len() as u32);
-    let version = build_version_info();
 
     let (machine, reloc_type) = target_machine();
-    let object = build_coff_object(&icon_png, &group_icon, &version, machine, reloc_type);
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
 
-    let out_path = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("rf_app_resources.o");
-    fs::write(&out_path, &object).unwrap_or_else(|error| {
-        panic!("写入资源目标文件失败（{}）：{error}", out_path.display());
-    });
-
-    // 只对可执行文件注入资源（库与测试目标不链接 PE 资源对象）。
-    println!("cargo:rustc-link-arg-bins={}", out_path.display());
+    // 三个可执行文件各自一份资源对象。本包（rf-app）的 bin 由 cargo 自动注入；
+    // rf-daemon / rf-probe 的 bin 不属于本包，由 `scripts/build*.{sh,ps1}` 通过
+    // `cargo rustc -C link-arg=<对象>` 注入，因此这里也把它们的对象一并生成到 OUT_DIR。
+    let targets = [
+        ("rf_app", "RouteFence 线路围栏", "RouteFence.exe"),
+        ("rf_daemon", "RouteFence 围栏守护服务", "rf-daemon.exe"),
+        ("rf_probe", "RouteFence 出口 IP 探针", "rf-probe.exe"),
+    ];
+    for (stem, description, original_filename) in targets {
+        let version = build_version_info(description, original_filename);
+        let object = build_coff_object(&icon_png, &group_icon, &version, machine, reloc_type);
+        let out_path = out_dir.join(format!("{stem}_resources.o"));
+        fs::write(&out_path, &object).unwrap_or_else(|error| {
+            panic!("写入资源目标文件失败（{}）：{error}", out_path.display());
+        });
+        if stem == "rf_app" {
+            // 只给本包的可执行文件注入资源（库与测试目标不链接 PE 资源对象）。
+            println!("cargo:rustc-link-arg-bins={}", out_path.display());
+        }
+    }
 }
 
 /// 目标架构对应的 COFF Machine 与 `ADDR32NB` 重定位类型。
@@ -93,16 +108,16 @@ fn build_group_icon(icon_bytes: u32) -> Vec<u8> {
 }
 
 /// 构造一份最小的 VS_VERSIONINFO 资源。
-fn build_version_info() -> Vec<u8> {
+fn build_version_info(description: &str, original_filename: &str) -> Vec<u8> {
     let fixed = fixed_file_info();
 
     let strings = vec![
         string_node("CompanyName", "RouteFence"),
-        string_node("FileDescription", "RouteFence 线路围栏"),
-        string_node("FileVersion", "0.2.0"),
-        string_node("OriginalFilename", "RouteFence.exe"),
+        string_node("FileDescription", description),
+        string_node("FileVersion", VERSION),
+        string_node("OriginalFilename", original_filename),
         string_node("ProductName", "RouteFence"),
-        string_node("ProductVersion", "0.2.0"),
+        string_node("ProductVersion", VERSION),
     ];
     let string_table = container_node("040904B0", strings);
     let string_file_info = container_node("StringFileInfo", vec![string_table]);

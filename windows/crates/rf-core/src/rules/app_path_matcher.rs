@@ -12,9 +12,9 @@ const PROTECTED_SYSTEM_PREFIXES: [&str; 5] = [
     r"c:\program files\windowsapps",
     r"c:\programdata\microsoft\windows\start menu",
     // Clash 客户端数据目录（对应 Swift 的 `/Library/Application Support/...` 前缀）：
-    // `%APPDATA%\com.follow.clash`（FlClash，path_provider 的 `company\product`）与
+    // `%APPDATA%\com.follow\clash`（FlClash，path_provider 的 `company\product`，两级目录）与
     // `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev`（Clash Verge Rev，`dirs::data_dir()` + APP_ID）。
-    "\\appdata\\roaming\\com.follow.clash",
+    "\\appdata\\roaming\\com.follow\\clash",
     "\\appdata\\roaming\\io.github.clash-verge-rev.clash-verge-rev",
 ];
 
@@ -52,7 +52,7 @@ fn is_drive_root(lower: &str) -> bool {
 
 /// 判断小写路径是否落在受保护前缀之下。
 ///
-/// 以 `\` 开头的条目（如 `\appdata\roaming\com.follow.clash`）可出现在任意盘符或父目录之下，
+/// 以 `\` 开头的条目（如 `\appdata\roaming\com.follow\clash`）可出现在任意盘符或父目录之下，
 /// 对应 Swift 版以 `/Library/Application Support/...` 这类绝对前缀保护客户端数据目录；
 /// 其余条目从路径开头匹配。
 fn prefix_is_protected(lower: &str, prefix: &str) -> bool {

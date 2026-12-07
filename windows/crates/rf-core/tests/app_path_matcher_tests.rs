@@ -61,7 +61,7 @@ fn protected_system_and_clash_paths() {
         r"C:\Program Files\Clash Verge\verge-mihomo.exe",
         r"C:\Program Files (x86)\Clash Verge\clash-verge.exe",
         r"C:\Users\admin\AppData\Local\Programs\FlClash\FlClash.exe",
-        r"C:\Users\admin\AppData\Roaming\com.follow.clash\data\config.json",
+        r"C:\Users\admin\AppData\Roaming\com.follow\clash\data\config.json",
         r"C:\Users\admin\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev\config.yaml",
         r"C:\Program Files\RouteFence\rf-daemon.exe",
         r"C:\Program Files\RouteFence\rf-app.exe",
@@ -84,6 +84,19 @@ fn protected_system_and_clash_paths() {
     for path in allowed {
         assert!(!M::is_protected_system_or_clash_path(path), "expected allowed: {path}");
     }
+
+    // 反例：FlClash 在 Windows 上使用两级 `%APPDATA%\com.follow\clash`（company\product），
+    // 单级的 `com.follow.clash` 目录并非其真实数据目录，不再视为受保护路径。
+    assert!(
+        !M::is_protected_system_or_clash_path(
+            r"C:\Users\admin\AppData\Roaming\com.follow.clash\data\config.json"
+        ),
+        "single-level com.follow.clash must not be treated as protected"
+    );
+    assert!(
+        !M::is_protected_system_or_clash_path(r"C:\Users\admin\AppData\Roaming\com.follow.clash"),
+        "single-level com.follow.clash directory must not be treated as protected"
+    );
 }
 
 #[test]

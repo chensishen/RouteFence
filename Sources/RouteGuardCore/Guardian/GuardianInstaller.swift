@@ -75,6 +75,7 @@ public final class GuardianInstaller: Sendable {
     public let paths: Paths
     private let adminScriptRunner: AdminScriptRunner
     private let managedProcessLock = OSAllocatedUnfairLock<Process?>(initialState: nil)
+    private let launchLock = NSLock()
 
     public init(
         paths: Paths = Paths(),
@@ -203,9 +204,35 @@ public final class GuardianInstaller: Sendable {
 
     // MARK: - Child Process Lifecycle (Non-Resident)
 
+    /// 检查守护 Unix Domain Socket 文件是否已存在
+    public func isSocketPresent() -> Bool {
+        FileManager.default.fileExists(atPath: paths.daemonSocketPath)
+    }
+
+    /// 轮询等待守护 Unix Domain Socket 就绪（每 50ms 检查一次，超时返回 false）
+    public func waitForSocketReady(timeoutSeconds: TimeInterval = 2.0) async -> Bool {
+        if isSocketPresent() {
+            return true
+        }
+        let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
+        while Date() < deadline {
+            if Task.isCancelled {
+                return false
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            if isSocketPresent() {
+                return true
+            }
+        }
+        return isSocketPresent()
+    }
+
     /// 若已安装，以主应用子进程方式启动 `RouteGuardDaemon --embedded --parent-pid <pid>`
     @discardableResult
     public func startDaemonIfInstalled(parentPID: pid_t = getpid()) throws -> Int32? {
+        launchLock.lock()
+        defer { launchLock.unlock() }
+
         if let existingPID = runningChildPID() {
             return existingPID
         }

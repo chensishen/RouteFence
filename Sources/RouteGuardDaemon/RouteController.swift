@@ -8,10 +8,26 @@ struct RouteInstallOutcome: Equatable, Sendable {
     let ipv6Installed: Bool
     let interfaceName: String
     let failedCIDRs: [String]
+    let errorDiagnostics: [String]
+
+    init(
+        ipv4Installed: Bool,
+        ipv6Installed: Bool,
+        interfaceName: String,
+        failedCIDRs: [String],
+        errorDiagnostics: [String] = []
+    ) {
+        self.ipv4Installed = ipv4Installed
+        self.ipv6Installed = ipv6Installed
+        self.interfaceName = interfaceName
+        self.failedCIDRs = failedCIDRs
+        self.errorDiagnostics = errorDiagnostics
+    }
 }
 
 /// 严格管理守护 +1 bit 非冲突拆分覆盖路由与系统 DNS 缓存刷新
 final class RouteController: @unchecked Sendable {
+    private let logger = Logger(subsystem: "com.routeguard.daemon", category: "routes")
     private let lock = NSLock()
     private var installedIPv4CIDRs: Set<String> = []
     private var installedIPv6CIDRs: Set<String> = []
@@ -48,7 +64,7 @@ final class RouteController: @unchecked Sendable {
         while let current = cursor {
             defer { cursor = current.pointee.ifa_next }
             guard let cName = current.pointee.ifa_name else { continue }
-            if String(cString: cName) == interfaceName {
+            if Self.decodeCString(cName) == interfaceName {
                 let flags = Int32(current.pointee.ifa_flags)
                 if (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0 {
                     return true
@@ -73,7 +89,7 @@ final class RouteController: @unchecked Sendable {
             let flags = Int32(current.pointee.ifa_flags)
             guard (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0 else { continue }
             guard let cName = current.pointee.ifa_name else { continue }
-            let name = String(cString: cName)
+            let name = Self.decodeCString(cName)
             guard name.hasPrefix("utun") else { continue }
 
             guard let addrPtr = current.pointee.ifa_addr else { continue }
@@ -228,7 +244,8 @@ final class RouteController: @unchecked Sendable {
                 ipv4Installed: false,
                 ipv6Installed: false,
                 interfaceName: interfaceName,
-                failedCIDRs: ["interface-down:\(interfaceName)"]
+                failedCIDRs: ["interface-down:\(interfaceName)"],
+                errorDiagnostics: ["Interface \(interfaceName) is not UP & RUNNING"]
             )
         }
 
@@ -236,56 +253,66 @@ final class RouteController: @unchecked Sendable {
         struct BatchResult: Sendable {
             var installed: Set<String> = []
             var failed: [String] = []
+            var diagnostics: [String] = []
         }
 
         // 1. 优先并发安装全部 IPv4 拆分覆盖路由，最小化无保护接管空窗
         let v4Lock = OSAllocatedUnfairLock(initialState: BatchResult())
         DispatchQueue.concurrentPerform(iterations: safeIPv4CIDRs.count) { index in
             let cidr = safeIPv4CIDRs[index]
-            let ok = self.addOrReplaceRoute(
+            let result = self.addOrReplaceRoute(
                 cidr: cidr,
                 interfaceName: interfaceName,
                 isIPv6: false,
                 preferChangeFirst: preferChangeFirst
             )
             v4Lock.withLock { state in
-                if ok {
+                if result.ok {
                     state.installed.insert(cidr)
                 } else {
                     state.failed.append(cidr)
+                    if let detail = result.errorDetail {
+                        state.diagnostics.append(detail)
+                    }
                 }
             }
         }
         let v4Batch = v4Lock.withLock { $0 }
         let newlyInstalledV4 = v4Batch.installed
         var failedV4 = v4Batch.failed.sorted()
+        var diagnosticsV4 = v4Batch.diagnostics.sorted()
 
         // 2. 全部 IPv4 覆盖路由落盘后，再检测宿主机非 TUN IPv6 默认路由并并发安装 IPv6 覆盖路由
         let shouldInstallV6 = hasNonTUNIPv6DefaultRoute()
         var newlyInstalledV6: Set<String> = []
         var failedV6: [String] = []
+        var diagnosticsV6: [String] = []
         if shouldInstallV6 {
             let safeIPv6CIDRs = GuardianRouteTable.ipv6OverrideCIDRs.filter { isSafeOverrideCIDR($0, isIPv6: true) }
             let v6Lock = OSAllocatedUnfairLock(initialState: BatchResult())
             DispatchQueue.concurrentPerform(iterations: safeIPv6CIDRs.count) { index in
                 let cidr = safeIPv6CIDRs[index]
-                let ok = self.addOrReplaceRoute(
+                let result = self.addOrReplaceRoute(
                     cidr: cidr,
                     interfaceName: interfaceName,
                     isIPv6: true,
                     preferChangeFirst: preferChangeFirst
                 )
                 v6Lock.withLock { state in
-                    if ok {
+                    if result.ok {
                         state.installed.insert(cidr)
                     } else {
                         state.failed.append(cidr)
+                        if let detail = result.errorDetail {
+                            state.diagnostics.append(detail)
+                        }
                     }
                 }
             }
             let v6Batch = v6Lock.withLock { $0 }
             newlyInstalledV6 = v6Batch.installed
             failedV6 = v6Batch.failed.sorted()
+            diagnosticsV6 = v6Batch.diagnostics.sorted()
         } else {
             // 若此前安装过 IPv6 覆盖路由而当前已无非 TUN IPv6 默认路由，清理之
             removeIPv6RoutesOnly()
@@ -295,6 +322,7 @@ final class RouteController: @unchecked Sendable {
         let interfaceStillUp = isInterfaceUpAndRunning(interfaceName)
         if !interfaceStillUp {
             failedV4.append("interface-down:\(interfaceName)")
+            diagnosticsV4.append("Interface \(interfaceName) went down during route installation")
         }
 
         let ipv4OK = interfaceStillUp
@@ -320,7 +348,8 @@ final class RouteController: @unchecked Sendable {
             ipv4Installed: ipv4OK,
             ipv6Installed: ipv6OK,
             interfaceName: interfaceName,
-            failedCIDRs: failedV4 + failedV6
+            failedCIDRs: failedV4 + failedV6,
+            errorDiagnostics: diagnosticsV4 + diagnosticsV6
         )
     }
 
@@ -349,8 +378,14 @@ final class RouteController: @unchecked Sendable {
 
     /// 刷新 macOS 系统 DNS 缓存，清除残留的 Clash Fake-IP（198.18.x.x）
     func flushSystemDNSCache() {
-        _ = runCommand(executable: "/usr/bin/dscacheutil", arguments: ["-flushcache"])
-        _ = runCommand(executable: "/usr/bin/killall", arguments: ["-HUP", "mDNSResponder"])
+        let dscache = runCommandWithStderr(executable: "/usr/bin/dscacheutil", arguments: ["-flushcache"])
+        if dscache.exitCode != 0 {
+            logger.warning("dscacheutil -flushcache failed: exit=\(dscache.exitCode) stderr=\(dscache.stderr, privacy: .public)")
+        }
+        let killall = runCommandWithStderr(executable: "/usr/bin/killall", arguments: ["-HUP", "mDNSResponder"])
+        if killall.exitCode != 0 && !killall.stderr.contains("No matching processes") {
+            logger.warning("killall -HUP mDNSResponder failed: exit=\(killall.exitCode) stderr=\(killall.stderr, privacy: .public)")
+        }
     }
 
     // MARK: - Private Helpers
@@ -401,7 +436,7 @@ final class RouteController: @unchecked Sendable {
         interfaceName: String,
         isIPv6: Bool,
         preferChangeFirst: Bool = false
-    ) -> Bool {
+    ) -> (ok: Bool, errorDetail: String?) {
         let addArgs: [String] = isIPv6
             ? ["-n", "add", "-inet6", "-net", cidr, "-interface", interfaceName]
             : ["-n", "add", "-net", cidr, "-interface", interfaceName]
@@ -412,46 +447,74 @@ final class RouteController: @unchecked Sendable {
             ? ["-n", "delete", "-inet6", "-net", cidr]
             : ["-n", "delete", "-net", cidr]
 
-        if preferChangeFirst {
-            // 优先原子 route change 切换至新接口（零空窗）
-            if runCommand(executable: "/sbin/route", arguments: changeArgs) == 0 {
-                return true
-            }
-            if runCommand(executable: "/sbin/route", arguments: addArgs) == 0 {
-                return true
-            }
-            _ = runCommand(executable: "/sbin/route", arguments: delArgs)
-            return runCommand(executable: "/sbin/route", arguments: addArgs) == 0
+        func formatFailure(_ op: String, _ res: (exitCode: Int32, stderr: String)) -> String {
+            let errPart = res.stderr.isEmpty ? "" : " (\(res.stderr))"
+            return "\(cidr)[\(op)]: exit=\(res.exitCode)\(errPart)"
         }
 
-        if runCommand(executable: "/sbin/route", arguments: addArgs) == 0 {
-            return true
+        if preferChangeFirst {
+            // 优先原子 route change 切换至新接口（零空窗）
+            if runCommandWithStderr(executable: "/sbin/route", arguments: changeArgs).exitCode == 0 {
+                return (true, nil)
+            }
+            if runCommandWithStderr(executable: "/sbin/route", arguments: addArgs).exitCode == 0 {
+                return (true, nil)
+            }
+            _ = runCommandWithStderr(executable: "/sbin/route", arguments: delArgs)
+            let retryAdd = runCommandWithStderr(executable: "/sbin/route", arguments: addArgs)
+            if retryAdd.exitCode == 0 {
+                return (true, nil)
+            }
+            return (false, formatFailure("add", retryAdd))
+        }
+
+        if runCommandWithStderr(executable: "/sbin/route", arguments: addArgs).exitCode == 0 {
+            return (true, nil)
         }
 
         // 处理 EEXIST（旧运行/中断切换残留路由）：优先原子 route change 覆盖，避免 delete+add 空窗
-        if runCommand(executable: "/sbin/route", arguments: changeArgs) == 0 {
-            return true
+        if runCommandWithStderr(executable: "/sbin/route", arguments: changeArgs).exitCode == 0 {
+            return (true, nil)
         }
 
         // 若内核拒绝原地修改（例如网关类型不兼容），删后重建
-        _ = runCommand(executable: "/sbin/route", arguments: delArgs)
-        return runCommand(executable: "/sbin/route", arguments: addArgs) == 0
+        _ = runCommandWithStderr(executable: "/sbin/route", arguments: delArgs)
+        let retryAdd = runCommandWithStderr(executable: "/sbin/route", arguments: addArgs)
+        if retryAdd.exitCode == 0 {
+            return (true, nil)
+        }
+        return (false, formatFailure("add", retryAdd))
     }
 
     private func runCommand(executable: String, arguments: [String]) -> Int32 {
+        runCommandWithStderr(executable: executable, arguments: arguments).exitCode
+    }
+
+    private func runCommandWithStderr(executable: String, arguments: [String]) -> (exitCode: Int32, stderr: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        let stderrPipe = Pipe()
+        process.standardError = stderrPipe
 
         do {
             try process.run()
+            let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
-            return process.terminationStatus
+            let errText = String(decoding: errData, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (process.terminationStatus, errText)
         } catch {
-            return -1
+            return (-1, error.localizedDescription)
+        }
+    }
+
+    private static func decodeCString(_ cString: UnsafePointer<CChar>) -> String {
+        let length = strlen(cString)
+        return cString.withMemoryRebound(to: UInt8.self, capacity: length) { ptr in
+            String(decoding: UnsafeBufferPointer(start: ptr, count: length), as: UTF8.self)
         }
     }
 

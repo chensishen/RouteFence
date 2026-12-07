@@ -15,6 +15,8 @@ use rf_core::rules::rule_generator::GeneratedRuleSets;
 use rf_proto::{GuardianConfig, GuardianStatus};
 
 pub mod backends;
+pub mod guardian_installer;
+pub mod guardian_ipc;
 mod stubs;
 
 pub use backends::real_backends;

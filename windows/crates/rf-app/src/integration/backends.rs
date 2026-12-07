@@ -6,7 +6,8 @@
 //! - [`RealStore`]：`DatabaseManager`（SQLite）+ `SecretStore` + `TrafficCollector`。
 //! - [`RealWatchdog`]：包装 `WatchdogService`，通过 [`EventSink`] 把其回调转成 [`WatchdogEvent`]。
 //! - [`RealProbe`]：`EgressProbeRunner` + `BypassInspector`（后者仅 Windows 可用）。
-//! - [`RealGuardian`]：`rf-core::guardian::*` 目前是空壳，统一返回明确的 `Backend` 错误。
+//! - [`RealGuardian`]：安装/生命周期委托 [`super::guardian_installer`]，状态/同步委托
+//!   [`super::guardian_ipc`]（仅在 Windows 可用；非 Windows 返回明确的 `Backend` 错误）。
 //!
 //! 多个后端共享一份 [`ClashState`]（当前发现到的 Clash 端点与客户端），使看门狗、流量采集与
 //! Clash 网关看到同一个控制接口。
@@ -100,7 +101,7 @@ pub fn real_backends() -> Backends {
 
     Backends {
         clash: Box::new(RealClash::new(shared.clone())),
-        guardian: Box::new(RealGuardian),
+        guardian: Box::new(RealGuardian::new()),
         watchdog: Box::new(RealWatchdog::new(AppSettings::default(), Some(std::sync::Arc::new(
             ProbesAdapter { shared: shared.clone() },
         )))),
@@ -897,16 +898,103 @@ impl ProbeGateway for RealProbe {
 
 /// 真实守护服务网关。
 ///
-/// `rf-core::guardian` 的 `decision_engine` / `ipc_client` / `installer` 目前仍是空壳模块，
-/// 因此除安装状态外一律返回明确的 `Backend` 错误，而不是伪造数据。
-pub struct RealGuardian;
-
-fn guardian_unavailable() -> IntegrationError {
-    IntegrationError::Backend(String::from(
-        "rf-core::guardian 模块（decision_engine / ipc_client / installer）当前为空壳，尚未实现；守护服务接入待后续任务",
-    ))
+/// 决策引擎在 `rf_core::guardian::decision_engine`（单一事实来源）；IPC 客户端与安装器因需要
+/// `rf-proto` 类型（`rf-proto` 依赖 `rf-core`，反向会成环）而放在本集成层：
+/// [`super::guardian_ipc`] 与 [`super::guardian_installer`]。非 Windows 平台上 `guard` 功能不可用，
+/// 返回明确的 `Backend` 错误。
+pub struct RealGuardian {
+    #[cfg(windows)]
+    installer: super::guardian_installer::GuardianInstaller<
+        super::guardian_installer::WindowsServiceControl,
+        super::guardian_installer::WindowsFileProbe,
+        super::guardian_installer::WindowsElevatedRunner,
+    >,
+    #[cfg(windows)]
+    ipc: super::guardian_ipc::GuardianIpcClient<super::guardian_ipc::WindowsPipeExchange>,
 }
 
+impl RealGuardian {
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                installer: super::guardian_installer::system_installer(),
+                ipc: super::guardian_ipc::GuardianIpcClient::new(
+                    super::guardian_ipc::WindowsPipeExchange,
+                )
+                .with_expected_version(rf_core::models::paths::DAEMON_BINARY_VERSION),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Default for RealGuardian {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+fn map_install_state(state: super::guardian_installer::InstallationState) -> GuardianInstallState {
+    use super::guardian_installer::InstallationState;
+    match state {
+        InstallationState::NotInstalled => GuardianInstallState::NotInstalled,
+        InstallationState::InstalledUpToDate => GuardianInstallState::InstalledUpToDate,
+        InstallationState::UpdateRequired => GuardianInstallState::UpdateRequired,
+        InstallationState::BundledHelperMissing => GuardianInstallState::BundledHelperMissing,
+    }
+}
+
+#[cfg(windows)]
+fn guardian_ipc_error(error: super::guardian_ipc::GuardianIpcError) -> IntegrationError {
+    IntegrationError::Backend(error.to_string())
+}
+
+#[cfg(windows)]
+impl GuardianGateway for RealGuardian {
+    fn install_state(&mut self) -> GuardianInstallState {
+        map_install_state(self.installer.installation_state())
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.installer.is_running()
+    }
+
+    fn install(&mut self) -> Result<(), IntegrationError> {
+        self.installer.install().map_err(IntegrationError::Backend)
+    }
+
+    fn revoke(&mut self) -> Result<(), IntegrationError> {
+        self.installer.revoke().map_err(IntegrationError::Backend)
+    }
+
+    fn start(&mut self) -> Result<(), IntegrationError> {
+        self.installer.start().map_err(IntegrationError::Backend)
+    }
+
+    fn status(&mut self) -> Result<GuardianStatus, IntegrationError> {
+        self.ipc.status().map_err(guardian_ipc_error)
+    }
+
+    fn sync_config(&mut self, config: &GuardianConfig) -> Result<GuardianStatus, IntegrationError> {
+        self.ipc.sync_config(config).map_err(guardian_ipc_error)
+    }
+
+    fn flush_dns(&mut self) -> Result<GuardianStatus, IntegrationError> {
+        self.ipc.flush_dns().map_err(guardian_ipc_error)
+    }
+}
+
+#[cfg(not(windows))]
+fn guardian_windows_only() -> IntegrationError {
+    IntegrationError::Backend(String::from("守护服务仅 Windows 支持"))
+}
+
+#[cfg(not(windows))]
 impl GuardianGateway for RealGuardian {
     fn install_state(&mut self) -> GuardianInstallState {
         GuardianInstallState::NotInstalled
@@ -917,26 +1005,26 @@ impl GuardianGateway for RealGuardian {
     }
 
     fn install(&mut self) -> Result<(), IntegrationError> {
-        Err(guardian_unavailable())
+        Err(guardian_windows_only())
     }
 
     fn revoke(&mut self) -> Result<(), IntegrationError> {
-        Err(guardian_unavailable())
+        Err(guardian_windows_only())
     }
 
     fn start(&mut self) -> Result<(), IntegrationError> {
-        Err(guardian_unavailable())
+        Err(guardian_windows_only())
     }
 
     fn status(&mut self) -> Result<GuardianStatus, IntegrationError> {
-        Err(guardian_unavailable())
+        Err(guardian_windows_only())
     }
 
     fn sync_config(&mut self, _config: &GuardianConfig) -> Result<GuardianStatus, IntegrationError> {
-        Err(guardian_unavailable())
+        Err(guardian_windows_only())
     }
 
     fn flush_dns(&mut self) -> Result<GuardianStatus, IntegrationError> {
-        Err(guardian_unavailable())
+        Err(guardian_windows_only())
     }
 }

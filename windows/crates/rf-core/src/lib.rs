@@ -12,6 +12,7 @@ pub mod clash;
 pub mod environment;
 pub mod guardian;
 pub mod models;
+pub mod probe_protocol;
 pub mod rules;
 pub mod storage;
 pub mod traffic;

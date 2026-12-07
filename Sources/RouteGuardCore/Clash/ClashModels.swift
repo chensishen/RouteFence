@@ -439,6 +439,7 @@ public struct ClashDiscoveryResult: Equatable, Sendable {
 public protocol ClashAPIControlling: Sendable {
     func getConfig() async throws -> ClashConfig
     func reloadConfig(path: String, force: Bool) async throws
+    func reloadConfig(payload: String, force: Bool) async throws
     func patchConfig(_ body: [String: AnyCodableValue]) async throws
     func getRules() async throws -> ClashRulesResponse
     func getRuleProviders() async throws -> ClashRuleProvidersResponse
@@ -452,6 +453,10 @@ public protocol ClashAPIControlling: Sendable {
 }
 
 public extension ClashAPIControlling {
+    func reloadConfig(payload: String, force: Bool) async throws {
+        // Default no-op for minimal mocks that only override path-based reload
+    }
+
     func getProxyProviders() async throws -> ClashProxyProvidersResponse {
         ClashProxyProvidersResponse(providers: [:])
     }

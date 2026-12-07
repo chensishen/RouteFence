@@ -23,6 +23,8 @@ actor MockClashController: ClashAPIControlling {
 
     var getConfigError: Error?
     var reloadConfigError: Error?
+    var reloadPathError: Error?
+    var reloadPayloadError: Error?
     var patchConfigError: Error?
     var getRulesError: Error?
     var getRuleProvidersError: Error?
@@ -35,6 +37,7 @@ actor MockClashController: ClashAPIControlling {
 
     private(set) var getConfigCallCount: Int = 0
     private(set) var reloadCalls: [ReloadCall] = []
+    private(set) var reloadedPayloads: [(payload: String, force: Bool)] = []
     private(set) var patchCalls: [[String: AnyCodableValue]] = []
     private(set) var getRulesCallCount: Int = 0
     private(set) var updatedRuleProviders: [String] = []
@@ -90,9 +93,18 @@ actor MockClashController: ClashAPIControlling {
         self.connectionsSnapshot = snapshot
     }
 
+    func setReloadPathError(_ error: Error?) {
+        self.reloadPathError = error
+    }
+
+    func setReloadPayloadError(_ error: Error?) {
+        self.reloadPayloadError = error
+    }
+
     func resetHistory() {
         getConfigCallCount = 0
         reloadCalls.removeAll()
+        reloadedPayloads.removeAll()
         patchCalls.removeAll()
         getRulesCallCount = 0
         updatedRuleProviders.removeAll()
@@ -111,7 +123,12 @@ actor MockClashController: ClashAPIControlling {
 
     func reloadConfig(path: String, force: Bool) async throws {
         reloadCalls.append(ReloadCall(path: path, force: force))
-        if let err = reloadConfigError { throw err }
+        if let err = reloadPathError ?? reloadConfigError { throw err }
+    }
+
+    func reloadConfig(payload: String, force: Bool) async throws {
+        reloadedPayloads.append((payload: payload, force: force))
+        if let err = reloadPayloadError ?? reloadConfigError { throw err }
     }
 
     func patchConfig(_ body: [String: AnyCodableValue]) async throws {

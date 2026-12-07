@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import JavaScriptCore
 import Testing
 @testable import RouteGuardCore
@@ -230,11 +231,12 @@ struct ClashVergePersistenceTests {
         let runtimeAfter1 = try String(contentsOf: patcher.runtimeConfigURL, encoding: .utf8)
         #expect(runtimeAfter1.contains("  enable: true"))
 
-        // 验证 reload 使用 force=false（绝不使用 force=true）
-        let reloads1 = await mock.reloadCalls
-        #expect(reloads1.count == 1)
-        #expect(reloads1[0].path == patcher.runtimeConfigURL.path)
-        #expect(reloads1[0].force == false)
+        // 验证 reload 使用 payload + force=false（绝不使用 force=true，且不走 path 触发 SAFE_PATHS）
+        let payloadReloads1 = await mock.reloadedPayloads
+        #expect(payloadReloads1.count == 1)
+        #expect(payloadReloads1[0].payload == runtimeAfter1)
+        #expect(payloadReloads1[0].force == false)
+        #expect(await mock.reloadCalls.isEmpty)
         #expect(await mock.getRulesCallCount == 1)
 
         // 验证 4 份文件各自生成了单一初始 .routeguard.bak
@@ -665,5 +667,212 @@ struct ClashVergePersistenceTests {
         #expect(GuardianRouteTable.allowedClashPathPrefixes.contains(
             "/Library/PrivilegedHelperTools/io.github.clash-verge-rev.clash-verge-rev.service.bundle"
         ))
+    }
+
+    @Test("W8A: Service Mode SAFE_PATHS HTTP 400 is bypassed via payload reload with inline providers and pinned rules")
+    func serviceModeSafePathsBypassViaPayloadReload() async throws {
+        let vergeDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("routeguard-verge-payload-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: vergeDir) }
+
+        let patcher = ClashVergeConfigPatcher(vergeDir: vergeDir)
+        try FileManager.default.createDirectory(at: patcher.profilesDirectory, withIntermediateDirectories: true)
+
+        let initialRuntime = """
+        mode: rule
+        external-controller: 127.0.0.1:9097
+        external-controller-unix: /var/run/clash-verge-service/users/501/verge-mihomo.sock
+        tun:
+          enable: true
+          stack: gvisor
+          auto-route: true
+        proxies:
+          - name: US-Oregon-WG
+            type: wireguard
+        rules:
+          - IP-CIDR,203.0.113.88/32,DIRECT
+          - MATCH,DIRECT
+        """
+        try initialRuntime.write(to: patcher.runtimeConfigURL, atomically: true, encoding: .utf8)
+
+        let app = ManagedApp(name: "Google Chrome", bundleID: "com.google.Chrome", bundlePath: "/Applications/Google Chrome.app")
+        let sets = RuleGenerator.generate(apps: [app], masterEnabled: true, blockAllManaged: false)
+
+        let mock = MockClashController(
+            config: ClashConfig(mode: "rule", tun: ClashTUNConfig(enable: true)),
+            rules: [
+                ClashRule(type: "IP-CIDR", payload: "203.0.113.88/32", proxy: "DIRECT"),
+                ClashRule(type: "RULE-SET", payload: "managed-apps-block", proxy: "REJECT"),
+                ClashRule(type: "RULE-SET", payload: "managed-apps", proxy: "US-Oregon-WG"),
+                ClashRule(type: "MATCH", payload: "", proxy: "DIRECT")
+            ],
+            ruleProviders: [
+                "managed-apps-block": ClashRuleProvider(name: "managed-apps-block", type: "inline", behavior: "classical", ruleCount: sets.blockRules.count),
+                "managed-apps": ClashRuleProvider(name: "managed-apps", type: "inline", behavior: "classical", ruleCount: sets.managedRules.count)
+            ]
+        )
+        await mock.setReloadPathError(
+            ClashAPIError.httpError(
+                statusCode: 400,
+                body: "path is not subpath of home directory or SAFE_PATHS: /Users/admin/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/clash-verge.yaml \n allowed paths: [/Library/Application Support/clash-verge-service/users/501/runtime]"
+            )
+        )
+
+        let result = try await patcher.applyAndReload(
+            ruleSets: sets,
+            wgOutboundName: "US-Oregon-WG",
+            allowLAN: false,
+            client: mock
+        )
+        #expect(result.ruleValidation.isValid == true)
+        #expect(result.alignedTUNEnabled == true)
+
+        let pathReloads = await mock.reloadCalls
+        #expect(pathReloads.isEmpty)
+
+        let payloadReloads = await mock.reloadedPayloads
+        #expect(payloadReloads.count == 1)
+        #expect(payloadReloads[0].force == false)
+
+        let payloadYAML = payloadReloads[0].payload
+        let diskYAML = try String(contentsOf: patcher.runtimeConfigURL, encoding: .utf8)
+        #expect(payloadYAML == diskYAML)
+        #expect(payloadYAML.contains("external-controller: 127.0.0.1:9097"))
+        #expect(payloadYAML.contains("external-controller-unix: /var/run/clash-verge-service/users/501/verge-mihomo.sock"))
+        #expect(payloadYAML.contains("managed-apps:"))
+        #expect(payloadYAML.contains("managed-apps-block:"))
+        #expect(payloadYAML.contains("type: inline"))
+        #expect(payloadYAML.contains("RULE-SET,managed-apps-block,REJECT"))
+        #expect(payloadYAML.contains("RULE-SET,managed-apps,US-Oregon-WG"))
+
+        // Real YAML validation error on payload must NOT be hidden or retried via path
+        await mock.resetHistory()
+        await mock.setReloadPathError(nil)
+        await mock.setReloadPayloadError(
+            ClashAPIError.httpError(statusCode: 400, body: "yaml: line 10: did not find expected key")
+        )
+        await #expect(throws: ClashAPIError.self) {
+            _ = try await patcher.applyAndReload(
+                ruleSets: sets,
+                wgOutboundName: "US-Oregon-WG",
+                allowLAN: false,
+                client: mock
+            )
+        }
+        #expect(await mock.reloadCalls.isEmpty)
+
+        // Explicit payload-unsupported HTTP 400 falls back to path reload with force=false
+        await mock.resetHistory()
+        await mock.setReloadPayloadError(
+            ClashAPIError.httpError(statusCode: 400, body: #"{"message":"payload reload is unsupported"}"#)
+        )
+        let fallbackResult = try await patcher.applyAndReload(
+            ruleSets: sets,
+            wgOutboundName: "US-Oregon-WG",
+            allowLAN: false,
+            client: mock
+        )
+        #expect(fallbackResult.ruleValidation.isValid == true)
+        let fallbackPathReloads = await mock.reloadCalls
+        #expect(fallbackPathReloads.count == 1)
+        #expect(fallbackPathReloads[0].path == patcher.runtimeConfigURL.path)
+        #expect(fallbackPathReloads[0].force == false)
+    }
+
+    @Test("W8A: ClashAPIClient.reloadConfig(payload:force:false) sends PUT /configs?force=false with JSON payload over Unix Socket")
+    func clashAPIClientReloadConfigPayloadOverUnixSocket() async throws {
+        let sockPath = "/tmp/rg-payload-\(UUID().uuidString.prefix(8)).sock"
+        defer { unlink(sockPath) }
+
+        let serverFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(serverFD >= 0)
+        defer { _ = Darwin.close(serverFD) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let pathBytes = Array(sockPath.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for (i, b) in pathBytes.enumerated() { raw[i] = b }
+        }
+
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(serverFD, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(bindRC == 0)
+        #expect(Darwin.listen(serverFD, 4) == 0)
+
+        let expectedSecret = "uds-payload-secret"
+        let serverTask = Task.detached { () -> Data in
+            let clientFD = Darwin.accept(serverFD, nil, nil)
+            guard clientFD >= 0 else { return Data() }
+            defer { _ = Darwin.close(clientFD) }
+
+            var received = Data()
+            var buf = [UInt8](repeating: 0, count: 4096)
+            let headerDelimiter = Data("\r\n\r\n".utf8)
+            var expectedTotalBytes: Int?
+
+            while true {
+                let n = Darwin.recv(clientFD, &buf, buf.count, 0)
+                if n <= 0 { break }
+                received.append(contentsOf: buf[0..<n])
+
+                if expectedTotalBytes == nil, let sepRange = received.range(of: headerDelimiter) {
+                    let headerText = String(decoding: received[..<sepRange.lowerBound], as: UTF8.self)
+                    let contentLength = headerText
+                        .components(separatedBy: "\r\n")
+                        .first { $0.lowercased().hasPrefix("content-length:") }?
+                        .split(separator: ":", maxSplits: 1)
+                        .last
+                        .flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? 0
+                    expectedTotalBytes = sepRange.upperBound + contentLength
+                }
+
+                if let targetBytes = expectedTotalBytes, received.count >= targetBytes {
+                    break
+                }
+            }
+
+            let response = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+            let respBytes = Array(response.utf8)
+            _ = respBytes.withUnsafeBytes { ptr in
+                Darwin.send(clientFD, ptr.baseAddress, ptr.count, 0)
+            }
+            return received
+        }
+
+        let payloadYAML = """
+        mode: rule
+        rule-providers:
+          managed-apps:
+            type: inline
+            behavior: classical
+            payload:
+              - PROCESS-NAME-REGEX,^Google Chrome( |$)
+        rules:
+          - RULE-SET,managed-apps,US-Oregon-WG
+          - MATCH,DIRECT
+        """
+
+        let client = try ClashAPIClient(urlString: "unix://\(sockPath)", secret: expectedSecret, timeoutInterval: 3.0)
+        try await client.reloadConfig(payload: payloadYAML, force: false)
+        let rawRequestData = await serverTask.value
+
+        let headerDelimiter = Data("\r\n\r\n".utf8)
+        let sepRange = try #require(rawRequestData.range(of: headerDelimiter))
+        let headerString = String(decoding: rawRequestData[..<sepRange.lowerBound], as: UTF8.self)
+        let bodyData = Data(rawRequestData[sepRange.upperBound...])
+
+        let requestLine = headerString.components(separatedBy: "\r\n").first
+        #expect(requestLine == "PUT /configs?force=false HTTP/1.1")
+        #expect(headerString.contains("Authorization: Bearer \(expectedSecret)"))
+        #expect(headerString.contains("Content-Type: application/json"))
+
+        let decodedBody = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: String])
+        #expect(decodedBody == ["payload": payloadYAML])
     }
 }

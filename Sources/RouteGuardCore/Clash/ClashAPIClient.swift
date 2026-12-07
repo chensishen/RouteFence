@@ -70,10 +70,22 @@ public struct ClashAPIClient: ClashAPIControlling, CustomStringConvertible, Cust
     }
 
     public func reloadConfig(path: String, force: Bool) async throws {
-        struct ReloadPayload: Encodable {
+        struct ReloadPathBody: Encodable {
             let path: String
         }
-        let body = try JSONEncoder().encode(ReloadPayload(path: path))
+        let body = try JSONEncoder().encode(ReloadPathBody(path: path))
+        try await putConfigs(body: body, force: force)
+    }
+
+    public func reloadConfig(payload: String, force: Bool) async throws {
+        struct ReloadPayloadBody: Encodable {
+            let payload: String
+        }
+        let body = try JSONEncoder().encode(ReloadPayloadBody(payload: payload))
+        try await putConfigs(body: body, force: force)
+    }
+
+    private func putConfigs(body: Data, force: Bool) async throws {
         let query = [URLQueryItem(name: "force", value: force ? "true" : "false")]
         _ = try await send(
             method: "PUT",

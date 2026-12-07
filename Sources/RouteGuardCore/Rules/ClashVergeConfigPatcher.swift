@@ -202,6 +202,21 @@ public struct ClashVergeConfigPatcher: Sendable {
         allowLAN: Bool,
         currentTUNEnabled: Bool? = nil
     ) throws {
+        _ = try patchFilesOnDiskReturningRuntimeYAML(
+            ruleSets: ruleSets,
+            wgOutboundName: wgOutboundName,
+            allowLAN: allowLAN,
+            currentTUNEnabled: currentTUNEnabled
+        )
+    }
+
+    @discardableResult
+    private func patchFilesOnDiskReturningRuntimeYAML(
+        ruleSets: GeneratedRuleSets,
+        wgOutboundName: String,
+        allowLAN: Bool,
+        currentTUNEnabled: Bool?
+    ) throws -> String {
         let fm = FileManager.default
         try fm.createDirectory(at: vergeDirectory, withIntermediateDirectories: true)
         try fm.createDirectory(at: profilesDirectory, withIntermediateDirectories: true)
@@ -240,9 +255,10 @@ public struct ClashVergeConfigPatcher: Sendable {
             currentTUNEnabled: currentTUNEnabled
         )
         try RuleGenerator.writeAtomic(content: patchedRuntime, to: runtimeConfigURL)
+        return patchedRuntime
     }
 
-    /// 修补全部 4 份持久化/运行态文件 -> `PUT /configs?force=false` 热重载 -> 重载后规则顺序校验
+    /// 修补全部 4 份持久化/运行态文件 -> `PUT /configs?force=false` (`{"payload": ...}`) 热重载 -> 重载后规则顺序校验
     public func applyAndReload(
         ruleSets: GeneratedRuleSets,
         wgOutboundName: String,
@@ -265,7 +281,7 @@ public struct ClashVergeConfigPatcher: Sendable {
             resolvedTUNEnabled = nil
         }
 
-        try patchFilesOnDisk(
+        let patchedRuntimeYAML = try patchFilesOnDiskReturningRuntimeYAML(
             ruleSets: ruleSets,
             wgOutboundName: outbound,
             allowLAN: allowLAN,
@@ -275,15 +291,19 @@ public struct ClashVergeConfigPatcher: Sendable {
         let alignedTUNEnabled: Bool
         if let resolvedTUNEnabled {
             alignedTUNEnabled = resolvedTUNEnabled
-        } else if let patchedRuntimeYAML = try? String(contentsOf: runtimeConfigURL, encoding: .utf8),
-                  let diskTUNEnabled = Self.readTUNEnableFromYAML(patchedRuntimeYAML) {
+        } else if let diskTUNEnabled = Self.readTUNEnableFromYAML(patchedRuntimeYAML) {
             alignedTUNEnabled = diskTUNEnabled
         } else {
             alignedTUNEnabled = false
         }
 
-        // Clash Verge Rev 必须使用 force=false 重载，避免重置 Service Mode TUN / 状态
-        try await client.reloadConfig(path: runtimeConfigURL.path, force: false)
+        // Clash Verge Rev 必须使用 force=false 重载，避免重置 Service Mode TUN / 状态；
+        // 优先使用 {"payload": ...} 直接通过控制通道下发配置正文，绕过 Service Mode SAFE_PATHS 限制。
+        do {
+            try await client.reloadConfig(payload: patchedRuntimeYAML, force: false)
+        } catch where Self.isPayloadUnsupportedError(error) {
+            try await client.reloadConfig(path: runtimeConfigURL.path, force: false)
+        }
 
         // 重载后执行置顶规则顺序与规则集 provider 条数校验
         let rulesResponse = try await client.getRules()
@@ -567,6 +587,15 @@ public struct ClashVergeConfigPatcher: Sendable {
         let typeUpper = parts[0].uppercased()
         guard typeUpper == "RULE-SET" || typeUpper == "RULESET" else { return false }
         return parts[1] == managedProviderName || parts[1] == blockProviderName
+    }
+
+    private static func isPayloadUnsupportedError(_ error: Error) -> Bool {
+        guard case ClashAPIError.httpError(statusCode: 400, let body) = error else {
+            return false
+        }
+        let normalized = body.lowercased()
+        return normalized.contains("payload")
+            && (normalized.contains("unsupported") || normalized.contains("not support"))
     }
 
     private static func readTUNEnableFromYAML(_ yaml: String) -> Bool? {

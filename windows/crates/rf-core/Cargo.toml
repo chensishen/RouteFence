@@ -23,8 +23,6 @@ ureq = { version = "2", default-features = false }
 turso_core = "0.8.4"
 # 本地时区换算（小时桶 -> 日桶）。
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-# 异步轮询循环。
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 # Windows API（仅在 cfg(windows) 模块内引用）。
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

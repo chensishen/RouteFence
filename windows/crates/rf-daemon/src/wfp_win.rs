@@ -243,7 +243,7 @@ impl FenceBackend for WfpBackend {
 
 impl WfpBackend {
     fn delete_all_tracked(&mut self) {
-        let ids: Vec<u64> = self.filter_ids.drain(..).collect();
+        let ids: Vec<u64> = std::mem::take(&mut self.filter_ids);
         for id in ids {
             let code = unsafe { FwpmFilterDeleteById0(self.engine, id) };
             // 已不存在视作成功。

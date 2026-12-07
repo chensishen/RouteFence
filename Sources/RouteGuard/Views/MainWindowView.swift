@@ -180,8 +180,18 @@ public struct MainWindowView: View {
                     title: "内置围栏守护需要更新授权",
                     message: "应用包内的 RouteGuardDaemon / mihomo 已更新，请重新完成一次管理员授权以同步最新守护组件。"
                 ) {
-                    Button("立即更新授权") {
+                    Button {
                         Task { await coordinator.updateGuardianBinary() }
+                    } label: {
+                        if coordinator.isAuthorizingGuardian {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("正在更新授权...")
+                            }
+                        } else {
+                            Text("立即更新授权")
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)

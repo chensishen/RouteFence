@@ -275,7 +275,7 @@ public final class AppCoordinator: ObservableObject {
         await watchdog.updateClient(clashClient)
         await restartTrafficCollector()
 
-        if guardianInstaller.isInstalled() && guardianInstaller.runningChildPID() == nil {
+        if !isAuthorizingGuardian && guardianInstaller.isInstalled() && guardianInstaller.runningChildPID() == nil {
             if (try? guardianInstaller.startDaemonIfInstalled()) != nil {
                 await waitForGuardianDaemonSocket(timeoutSeconds: 2.0)
             }
@@ -1445,6 +1445,8 @@ public final class AppCoordinator: ObservableObject {
         guard !isAuthorizingGuardian else { return }
         isAuthorizingGuardian = true
         defer { isAuthorizingGuardian = false }
+        lastErrorMessage = nil
+        lastSurfacedGuardianErrorMessage = nil
 
         let installer = guardianInstaller
         let env = bundleEnvironment
@@ -1455,9 +1457,10 @@ public final class AppCoordinator: ObservableObject {
 
             refreshGuardianInstallState()
             _ = try installer.startDaemonIfInstalled()
-            await waitForGuardianSocketAndSync()
+            await waitForGuardianSocketAndSync(allowDuringAuthorization: true)
             showNotice("内置围栏守护已授权并启动")
         } catch {
+            refreshGuardianInstallState()
             lastErrorMessage = "内置围栏守护授权失败：\(error.localizedDescription)"
         }
     }
@@ -1466,22 +1469,41 @@ public final class AppCoordinator: ObservableObject {
         guard !isAuthorizingGuardian else { return }
         isAuthorizingGuardian = true
         defer { isAuthorizingGuardian = false }
+        lastErrorMessage = nil
+        lastSurfacedGuardianErrorMessage = nil
 
         let installer = guardianInstaller
         let ipcClient = guardianIPCClient
         let env = bundleEnvironment
         do {
-            await installer.stopDaemonGracefully(ipcClient: ipcClient, timeoutSeconds: 3.0)
+            guardianStatus = nil
+            consecutiveGuardianIPCFailures = 0
+            await installer.stopDaemonGracefully(ipcClient: ipcClient, timeoutSeconds: 2.0)
+
             try await Task.detached(priority: .userInitiated) {
                 try installer.installEmbeddedGuardian(from: env)
             }.value
 
             refreshGuardianInstallState()
+            guard guardianInstallState != .updateRequired else {
+                if installer.isInstalled() {
+                    _ = try? installer.startDaemonIfInstalled()
+                    await waitForGuardianSocketAndSync(allowDuringAuthorization: true)
+                }
+                lastErrorMessage = "更新后内置围栏守护二进制校验哈希仍与当前应用包不一致，请确认应用位置后重试授权。"
+                return
+            }
+
             _ = try installer.startDaemonIfInstalled()
-            await waitForGuardianSocketAndSync()
+            await waitForGuardianSocketAndSync(allowDuringAuthorization: true)
             showNotice("已更新内置围栏守护二进制并重新启动")
         } catch {
             lastErrorMessage = "更新内置围栏守护失败：\(error.localizedDescription)"
+            refreshGuardianInstallState()
+            if installer.isInstalled() {
+                _ = try? installer.startDaemonIfInstalled()
+                await waitForGuardianSocketAndSync(allowDuringAuthorization: true)
+            }
         }
     }
 
@@ -1508,9 +1530,13 @@ public final class AppCoordinator: ObservableObject {
         }
     }
 
-    private func waitForGuardianSocketAndSync() async {
-        for _ in 0..<15 {
-            if await syncGuardianNow(forceFlushDNS: false) {
+    private func waitForGuardianSocketAndSync(allowDuringAuthorization: Bool = false) async {
+        _ = await guardianInstaller.waitForSocketReady(timeoutSeconds: 2.5)
+        for _ in 0..<10 {
+            if Task.isCancelled {
+                return
+            }
+            if await syncGuardianNow(forceFlushDNS: false, allowDuringAuthorization: allowDuringAuthorization) {
                 return
             }
             try? await Task.sleep(nanoseconds: 200_000_000)
@@ -1565,7 +1591,13 @@ public final class AppCoordinator: ObservableObject {
     }
 
     @discardableResult
-    public func syncGuardianNow(forceFlushDNS: Bool = false) async -> Bool {
+    public func syncGuardianNow(
+        forceFlushDNS: Bool = false,
+        allowDuringAuthorization: Bool = false
+    ) async -> Bool {
+        if isAuthorizingGuardian && !allowDuringAuthorization {
+            return false
+        }
         refreshGuardianInstallState()
         guard guardianInstaller.isInstalled() else {
             consecutiveGuardianIPCFailures = 0
@@ -1684,6 +1716,10 @@ public final class AppCoordinator: ObservableObject {
         guardianSyncTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
+                if self.isAuthorizingGuardian {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
+                }
                 if self.guardianInstaller.isInstalled() {
                     if let status = try? await self.guardianIPCClient.fetchStatus() {
                         self.consecutiveGuardianIPCFailures = 0

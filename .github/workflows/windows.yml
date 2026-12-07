@@ -38,6 +38,17 @@ jobs:
       - name: Build release
         run: cargo build --release
 
+      - name: Inject icon and version resources into daemon and probe
+        shell: pwsh
+        run: |
+          $base = 'target/release/build'
+          $daemon = Get-ChildItem -Path $base -Recurse -Filter 'rf_daemon_resources.o' | Select-Object -First 1 -ExpandProperty FullName
+          $probe  = Get-ChildItem -Path $base -Recurse -Filter 'rf_probe_resources.o'  | Select-Object -First 1 -ExpandProperty FullName
+          cargo rustc --release -p rf-daemon --bin rf-daemon -- -C "link-arg=$daemon"
+          if ($LASTEXITCODE -ne 0) { throw "rf-daemon 资源注入失败" }
+          cargo rustc --release -p rf-probe --bin rf-probe -- -C "link-arg=$probe"
+          if ($LASTEXITCODE -ne 0) { throw "rf-probe 资源注入失败" }
+
       - name: Assemble dist
         shell: pwsh
         run: |

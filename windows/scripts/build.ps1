@@ -17,9 +17,23 @@ $TargetDir = Join-Path $WindowsDir 'target\release'
 
 Set-Location $WindowsDir
 
-Write-Host "==> cargo build --release（rf-app / rf-daemon / rf-probe）"
-cargo build --release -p rf-app -p rf-daemon -p rf-probe
+Write-Host "==> cargo build --release（rf-app）"
+cargo build --release -p rf-app
 if ($LASTEXITCODE -ne 0) { throw "cargo build 失败，退出码 $LASTEXITCODE" }
+
+# 定位 build.rs 为守护 / 探针生成的资源对象（本包的 bin 由 cargo 自动注入，其余两个在此注入）。
+$BuildBase = Join-Path $TargetDir 'build'
+$DaemonRes = Get-ChildItem -Path $BuildBase -Recurse -Filter 'rf_daemon_resources.o' |
+    Select-Object -First 1 -ExpandProperty FullName
+$ProbeRes = Get-ChildItem -Path $BuildBase -Recurse -Filter 'rf_probe_resources.o' |
+    Select-Object -First 1 -ExpandProperty FullName
+if (-not $DaemonRes -or -not $ProbeRes) { throw "未找到守护 / 探针的资源对象，无法注入图标与版本信息" }
+
+Write-Host "==> cargo rustc --release（rf-daemon / rf-probe，注入图标与版本信息）"
+cargo rustc --release -p rf-daemon --bin rf-daemon -- -C "link-arg=$DaemonRes"
+if ($LASTEXITCODE -ne 0) { throw "cargo rustc（rf-daemon）失败，退出码 $LASTEXITCODE" }
+cargo rustc --release -p rf-probe --bin rf-probe -- -C "link-arg=$ProbeRes"
+if ($LASTEXITCODE -ne 0) { throw "cargo rustc（rf-probe）失败，退出码 $LASTEXITCODE" }
 
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 

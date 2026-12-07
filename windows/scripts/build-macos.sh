@@ -38,8 +38,8 @@ if [ -z "${DAEMON_RES}" ] || [ -z "${PROBE_RES}" ]; then
 fi
 
 echo "==> 编译（Release）：rf-daemon / rf-probe（注入图标与版本信息）"
-cargo rustc --release --target "${TRIPLE}" -p rf-daemon -- -C "link-arg=${DAEMON_RES}"
-cargo rustc --release --target "${TRIPLE}" -p rf-probe -- -C "link-arg=${PROBE_RES}"
+cargo rustc --release --target "${TRIPLE}" -p rf-daemon --bin rf-daemon -- -C "link-arg=${DAEMON_RES}"
+cargo rustc --release --target "${TRIPLE}" -p rf-probe --bin rf-probe -- -C "link-arg=${PROBE_RES}"
 
 mkdir -p "${DIST_DIR}"
 rm -f "${DIST_DIR}/RouteFence.exe" \

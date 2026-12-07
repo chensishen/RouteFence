@@ -36,8 +36,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 产物输出到 `windows\dist\`：
 
 - `RouteFence.exe` — 主程序（含图标与版本信息资源）
-- `rf-daemon.exe` — 守护服务（`rf-daemon` 包，保持 Cargo 目标名）
-- `rf-probe.exe` — 探针工具（`rf-probe` 包，保持 Cargo 目标名）
+- `rf-daemon.exe` — 守护服务（`rf-daemon` 包，保持 Cargo 目标名；含图标与版本信息资源）
+- `rf-probe.exe` — 探针工具（`rf-probe` 包，保持 Cargo 目标名；含图标与版本信息资源）
 - `SHA256SUMS` — 校验和
 
 ### 在 macOS 上交叉编译
@@ -56,8 +56,8 @@ cd windows
 bash scripts/build-macos.sh
 ```
 
-脚本会编译三个产物到 `windows/dist/`，生成 `SHA256SUMS`，并用一个内联 Python 脚本校验
-`RouteFence.exe` 的资源节确实包含 `RT_ICON` / `RT_GROUP_ICON` / `RT_VERSION`。
+脚本会编译三个产物到 `windows/dist/`，生成 `SHA256SUMS`，并用一个内联 Python 脚本逐一校验
+三个可执行文件的资源节确实包含 `RT_ICON` / `RT_GROUP_ICON` / `RT_VERSION`。
 
 ### 测试与检查
 
@@ -76,6 +76,8 @@ cargo check -p rf-app --target x86_64-pc-windows-gnu
 （`RT_GROUP_ICON`、`RT_ICON`、`RT_VERSION`），并对每个
 `IMAGE_RESOURCE_DATA_ENTRY.OffsetToData` 生成 `IMAGE_REL_AMD64_ADDR32NB` 重定位，由链接器
 在最终布局时修正为 RVA。图标取自仓库根目录 `Assets/Icons/AppIcon.png`（缩放为 256×256 PNG）。
+`build.rs` 为 `rf-app` 自带的 bin 自动注入；`rf-daemon.exe` / `rf-probe.exe` 不是本包的 bin，
+由 `scripts/build.*` 在构建后用 `cargo rustc -C link-arg=<资源对象>` 注入同一份资源对象。
 
 ## 功能范围
 

@@ -227,6 +227,9 @@ public struct StatsView: View {
                                 Text(app.name)
                                     .font(.system(size: 12, weight: .medium))
                                     .lineLimit(1)
+                                if app.isCLITool {
+                                    CLIToolTagPill()
+                                }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
 

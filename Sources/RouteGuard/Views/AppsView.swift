@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 public struct AppsView: View {
     @ObservedObject public var coordinator: AppCoordinator
+    @ViewState private var showAddCLISheet: Bool = false
 
     public init(coordinator: AppCoordinator) {
         self.coordinator = coordinator
@@ -26,6 +27,9 @@ public struct AppsView: View {
                         .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
+        }
+        .sheet(isPresented: $showAddCLISheet) {
+            AddCLIToolSheet(coordinator: coordinator)
         }
     }
 
@@ -90,6 +94,14 @@ public struct AppsView: View {
             )
 
             Button {
+                showAddCLISheet = true
+            } label: {
+                Label("添加 CLI", systemImage: "terminal")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+
+            Button {
                 presentAddAppPanel()
             } label: {
                 Label("添加应用", systemImage: "plus")
@@ -130,6 +142,9 @@ public struct AppsView: View {
                     Text(app.name)
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
+                    if app.isCLITool {
+                        CLIToolTagPill()
+                    }
                     AppBadgePill(badge: badge, compact: true)
                 }
 
@@ -235,20 +250,30 @@ public struct AppsView: View {
                 Text("围栏内尚无应用")
                     .font(.title3.weight(.semibold))
 
-                Text("添加 `.app` 并开启「加入围栏」后，该应用的全部 TCP / UDP / DNS 流量将仅经由专属 WireGuard 线路通行；线路或 VPN 失效时自动封闭断网，绝不回退本地直连。")
+                Text("添加 `.app` 应用或命令行工具（Claude Code、Antigravity CLI、Codex CLI 等）并开启「加入围栏」后，其全部 TCP / UDP / DNS 流量将仅经由专属 WireGuard 线路通行；线路或 VPN 失效时自动封闭断网，绝不回退本地直连。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 460)
+                    .frame(maxWidth: 480)
             }
 
-            Button {
-                presentAddAppPanel()
-            } label: {
-                Label("添加第一个应用", systemImage: "plus")
+            HStack(spacing: 10) {
+                Button {
+                    presentAddAppPanel()
+                } label: {
+                    Label("添加应用 (.app)", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+
+                Button {
+                    showAddCLISheet = true
+                } label: {
+                    Label("添加命令行工具", systemImage: "terminal")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(24)

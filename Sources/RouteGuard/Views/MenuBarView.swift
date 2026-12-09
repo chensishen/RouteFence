@@ -265,6 +265,9 @@ public struct MenuBarView: View {
                     Text(app.name)
                         .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
+                    if app.isCLITool {
+                        CLIToolTagPill()
+                    }
                     AppBadgePill(badge: badge, compact: true)
                 }
 

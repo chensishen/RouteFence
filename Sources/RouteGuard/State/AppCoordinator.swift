@@ -65,6 +65,7 @@ public final class AppCoordinator: ObservableObject {
 
     @Published public var settings: AppSettings = AppSettings()
     @Published public var apps: [ManagedApp] = []
+    @Published public var discoveredCLITools: [DiscoveredCLITool] = []
     @Published public var availableProxies: [ClashProxyInfo] = []
     @Published public var proxiesMap: [String: ClashProxyInfo] = [:]
     @Published public var discoveryResults: [ClashDiscoveryResult] = []
@@ -787,6 +788,16 @@ public final class AppCoordinator: ObservableObject {
             return
         }
 
+        if !standardizedPath.lowercased().hasSuffix(".app") {
+            switch CLIToolDiscovery.resolveCustomCommand(standardizedPath, customName: nil) {
+            case .success(let tool):
+                _ = await addCLITool(tool)
+            case .failure(let err):
+                lastErrorMessage = err.localizedDescription
+            }
+            return
+        }
+
         if ProcessController.isProtectedSystemOrClashPath(standardizedPath) {
             lastErrorMessage = "安全拒绝：不能将系统关键路径、Clash 客户端或 RouteFence 自身加入围栏（\(standardizedPath)）。"
             return
@@ -821,6 +832,69 @@ public final class AppCoordinator: ObservableObject {
             showNotice("已将「\(newApp.name)」加入围栏")
         } catch {
             lastErrorMessage = "添加应用失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func isCLIToolAdded(_ tool: DiscoveredCLITool) -> Bool {
+        let targetBundleID = "cli:\(tool.id)"
+        let normalizedPrimary = AppPathMatcher.normalizePath(tool.primaryPath)
+        let canonicalPrimary = normalizedPrimary.isEmpty ? "" : AppPathMatcher.canonicalPath(normalizedPrimary)
+
+        return apps.contains { app in
+            if app.bundleID == targetBundleID {
+                return true
+            }
+            let appNormalizedPath = AppPathMatcher.normalizePath(app.bundlePath)
+            guard !normalizedPrimary.isEmpty, !appNormalizedPath.isEmpty else {
+                return false
+            }
+            if appNormalizedPath == normalizedPrimary {
+                return true
+            }
+            if !canonicalPrimary.isEmpty {
+                if appNormalizedPath == canonicalPrimary || AppPathMatcher.canonicalPath(appNormalizedPath) == canonicalPrimary {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    public func refreshDiscoveredCLITools() {
+        discoveredCLITools = CLIToolDiscovery.discoverInstalledTools()
+    }
+
+    public func addCLITool(_ tool: DiscoveredCLITool) async -> Bool {
+        guard !isCLIToolAdded(tool) else {
+            lastErrorMessage = "该命令行工具已在围栏列表中：\(tool.displayName)"
+            return false
+        }
+        guard let newApp = tool.toManagedApp(enabled: true) else {
+            lastErrorMessage = "无法添加「\(tool.displayName)」：工具未安装或属于系统/Clash 受保护路径。"
+            return false
+        }
+
+        do {
+            try await database?.upsertApp(newApp)
+            apps.append(newApp)
+            selectedAppID = newApp.id
+            lastErrorMessage = nil
+            await syncAfterAppFenced([newApp])
+            showNotice("已将命令行工具「\(newApp.name)」加入围栏")
+            return true
+        } catch {
+            lastErrorMessage = "添加命令行工具失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    public func addCustomCLIExecutable(name: String?, pathOrCommand: String) async -> Bool {
+        switch CLIToolDiscovery.resolveCustomCommand(pathOrCommand, customName: name) {
+        case .failure(let err):
+            lastErrorMessage = err.localizedDescription
+            return false
+        case .success(let tool):
+            return await addCLITool(tool)
         }
     }
 

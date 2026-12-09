@@ -150,6 +150,23 @@ public struct AppBadgePill: View {
     }
 }
 
+public struct CLIToolTagPill: View {
+    public init() {}
+
+    public var body: some View {
+        Text("CLI")
+            .font(.system(size: 9.5, weight: .semibold))
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 1.5)
+            .foregroundStyle(Color.blue)
+            .background(Color.blue.opacity(0.13), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.blue.opacity(0.24), lineWidth: 0.5)
+            )
+    }
+}
+
 public struct AppIconView: View {
     public let bundlePath: String
     public var size: CGFloat = 28
@@ -172,14 +189,41 @@ public struct AppIconView: View {
         return icon
     }
 
+    private var isCLIToolPath: Bool {
+        !bundlePath.lowercased().hasSuffix(".app")
+    }
+
     public var body: some View {
-        Image(nsImage: Self.cachedIcon(for: bundlePath))
-            .resizable()
-            .interpolation(.high)
-            .aspectRatio(contentMode: .fit)
+        if isCLIToolPath {
+            ZStack {
+                RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.blue, Color.indigo],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
+                    )
+
+                Image(systemName: "terminal.fill")
+                    .font(.system(size: max(10, size * 0.48), weight: .semibold))
+                    .foregroundStyle(.white)
+            }
             .frame(width: size, height: size)
-            .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
-            .shadow(color: .black.opacity(0.12), radius: 2, x: 0, y: 1)
+            .shadow(color: Color.blue.opacity(0.22), radius: 2.5, x: 0, y: 1)
+        } else {
+            Image(nsImage: Self.cachedIcon(for: bundlePath))
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+                .shadow(color: .black.opacity(0.12), radius: 2, x: 0, y: 1)
+        }
     }
 }
 

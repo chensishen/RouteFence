@@ -71,6 +71,9 @@ public struct AppDetailView: View {
                 HStack(spacing: 8) {
                     Text(app.name)
                         .font(.system(size: 16.5, weight: .bold))
+                    if app.isCLITool {
+                        CLIToolTagPill()
+                    }
                     AppBadgePill(badge: badge)
                 }
 
@@ -84,6 +87,22 @@ public struct AppDetailView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
+
+                if app.isCLITool {
+                    let processNames = AppPathMatcher.processNamePrefixes(
+                        bundlePath: app.bundlePath,
+                        extraPaths: app.extraPaths,
+                        appName: app.name
+                    )
+                    Text(
+                        processNames.isEmpty
+                            ? "匹配进程名：仅按路径匹配（脚本包装器已跳过通用解释器）"
+                            : "匹配进程名：\(processNames.joined(separator: ", "))"
+                    )
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                }
             }
 
             Spacer()

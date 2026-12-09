@@ -12,7 +12,7 @@
 
 ---
 
-**RouteFence（线路围栏）** 是一款运行于 macOS 14+、**零第三方依赖**的 Swift 6 原生桌面应用（提供主窗口 + 菜单栏常驻控制，Dock 与 `⌘Tab` 可见，关闭主窗口后菜单栏继续防护）。它用于在 **FlClash** 或 **Clash Verge Rev**（Mihomo 内核 TUN 模式）之上，为指定应用构建一条**严格不可回退（Fail-Closed）**的专属代理线路：正常时仅经唯一指定代理叶子节点通行；线路异常、切至非代理节点或 VPN 离线时立即封闭断网，绝不静默回退本地直连。
+**RouteFence（线路围栏）** 是一款运行于 macOS 14+、**零第三方依赖**的 Swift 6 原生桌面应用（提供主窗口 + 菜单栏常驻控制，Dock 与 `⌘Tab` 可见，关闭主窗口后菜单栏继续防护）。它用于在 **FlClash** 或 **Clash Verge Rev**（Mihomo 内核 TUN 模式）之上，为指定应用（同时支持 macOS `.app` 桌面应用与命令行 CLI 工具）构建一条**严格不可回退（Fail-Closed）**的专属代理线路：正常时仅经唯一指定代理叶子节点通行；线路异常、切至非代理节点或 VPN 离线时立即封闭断网，绝不静默回退本地直连。
 
 ## 为什么需要 RouteFence / 核心特性
 
@@ -23,6 +23,15 @@
 - **非驻留内置守护**：内建 `RouteGuardDaemon` + `mihomo`（`gvisor` TUN）与 `+1 bit` 非冲突拆分路由，随 `RouteFence.app` 生命周期启停，**不安装任何后台常驻 `LaunchDaemon`**；`Cmd+Q` 退出时自动卸载全部覆盖路由并刷新系统 DNS 缓存，洁净退场。
 - **双客户端自适应与防泄漏屏障**：同时适配 **FlClash** 与 **Clash Verge Rev**（含 Service Mode Unix Socket），支持**智能识别并跟随**当前活跃独立代理节点（切至 `DIRECT` / `REJECT` 时自动封闭围栏），并在节点或客户端切换瞬间启用「切换保护屏障」防止过渡期直连泄漏。
 - **流量观测与安全验证**：纯本机 SQLite3（WAL 模式）按小时桶与天维度记录围栏内外流量统计（小时桶保留 90 天并自动按天压缩）；内置独立进程 `EgressProbe` 出口 IP 探针与 `BypassInspector` 物理网卡旁路直连定期巡检。
+- **桌面应用 + 命令行工具（CLI）双栖围栏**：同时支持标准 macOS `.app` 桌面应用与终端**命令行工具（CLI）**，内置支持 **Claude Code (`claude`)**、**Antigravity CLI (`agy` / `antigravity`)**、**Codex CLI (`codex`)**、**Gemini CLI (`gemini`)**、**OpenCode CLI (`opencode`)**、**Cursor Agent CLI (`cursor-agent`)**、**GitHub CLI (`gh`)**、**Aider (`aider`)** 等常见工具，并支持按命令名或绝对路径添加任意自定义可执行文件。
+
+### 命令行工具支持（CLI Fencing）
+
+在 **应用 → 添加 CLI** 中，可一键扫描发现本机已安装的 **Claude Code**、**Codex CLI**、**Antigravity CLI** 等预设命令行工具，也可输入任意命令名（自动检索 `PATH` 与常见用户目录）或可执行文件绝对路径（支持 `~/` 展开）将其纳入专属代理围栏。针对 CLI 工具常见的多版本布局与运行方式，RouteFence 内置了专项工程防护：
+
+- **软链接真实路径解析 & 版本目录自动纳入**：自动解析并追踪符号链接真实路径与独立版本容器目录——例如 `~/.local/bin/codex` → `~/.codex/packages/standalone/releases/...`、`~/.local/share/claude/versions`、Orca 内置 `claude` 运行时（`~/Library/Application Support/orca/agent-runtimes/claude`）以及 Homebrew `Cellar` / `Caskroom`，避免工具自动升级切换版本后脱围。
+- **原生 Mach-O 与脚本包装器识别**：自动识别 Mach-O 原生可执行文件与 `#!` 脚本包装器；严格屏蔽 `node` / `python3` / `bash` / `zsh` 等通用解释器进程名进入全局 `PROCESS-NAME-REGEX`，避免误拦截本机其他脚本工具，并针对脚本包装器提示补充子目录或原生二进制路径。
+- **系统安全边界**：支持 `/usr/local/bin/<tool>`、`/opt/homebrew/bin/<tool>`、`~/.local/bin/<tool>` 等用户级 CLI 路径，同时继续严格禁止将 macOS SIP 系统路径（如 `/System/`、`/usr/bin/`、`/bin/`、`/sbin/`）、整个 `bin` 目录（如 `/usr/local/bin`、`/opt/homebrew/bin`、`~/.local/bin`）或 Clash / RouteFence 自身（含指向受保护路径的软链接）加入围栏。
 
 ---
 

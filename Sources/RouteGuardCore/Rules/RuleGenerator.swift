@@ -98,9 +98,11 @@ public enum RuleGenerator {
             }
 
             // K1: 为每个围栏内应用同步生成 PROCESS-NAME-REGEX
-            if let prefix = AppPathMatcher.processNamePrefix(bundlePath: normalizedBundle, appName: app.name),
-               isSafeRuleInput(prefix),
-               !prefix.isEmpty {
+            for prefix in AppPathMatcher.processNamePrefixes(
+                bundlePath: normalizedBundle,
+                extraPaths: app.extraPaths,
+                appName: app.name
+            ) where isSafeRuleInput(prefix) && !prefix.isEmpty {
                 let nameRegex = AppPathMatcher.processNameRegex(for: prefix)
                 rules.append("PROCESS-NAME-REGEX,\(nameRegex)")
             }

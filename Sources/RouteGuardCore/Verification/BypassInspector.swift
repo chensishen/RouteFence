@@ -545,15 +545,18 @@ public actor BypassInspector {
         let trimmedCmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCmd.isEmpty else { return nil }
         for app in enabledApps {
-            guard let prefix = AppPathMatcher.processNamePrefix(bundlePath: app.bundlePath, appName: app.name) else {
-                continue
-            }
-            if trimmedCmd == prefix || trimmedCmd.hasPrefix(prefix + " ") {
-                return app
-            }
-            // 处理 lsof 9 字符截断（例如 "Google Chrome" -> "Google Ch"）
-            if trimmedCmd.count >= 9 && prefix.hasPrefix(trimmedCmd) {
-                return app
+            for prefix in AppPathMatcher.processNamePrefixes(
+                bundlePath: app.bundlePath,
+                extraPaths: app.extraPaths,
+                appName: app.name
+            ) {
+                if trimmedCmd == prefix || trimmedCmd.hasPrefix(prefix + " ") {
+                    return app
+                }
+                // 处理 lsof 9 字符截断（例如 "Google Chrome" -> "Google Ch"，"antigravity-hans" -> "antigravi"）
+                if trimmedCmd.count >= 9 && prefix.hasPrefix(trimmedCmd) {
+                    return app
+                }
             }
         }
         return nil

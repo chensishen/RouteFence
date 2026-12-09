@@ -390,11 +390,14 @@ public actor TrafficCollector {
         let trimmedName = processName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { return nil }
         for app in apps {
-            guard let prefix = AppPathMatcher.processNamePrefix(bundlePath: app.bundlePath, appName: app.name) else {
-                continue
-            }
-            if trimmedName == prefix || trimmedName.hasPrefix(prefix + " ") {
-                return app
+            for prefix in AppPathMatcher.processNamePrefixes(
+                bundlePath: app.bundlePath,
+                extraPaths: app.extraPaths,
+                appName: app.name
+            ) {
+                if trimmedName == prefix || trimmedName.hasPrefix(prefix + " ") {
+                    return app
+                }
             }
         }
         return nil

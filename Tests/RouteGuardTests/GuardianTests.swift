@@ -283,6 +283,7 @@ struct GuardianTests {
                     bundlePath: "/Applications/Telegram.app",
                     extraPaths: [
                         "/usr/local/bin/tg-helper",
+                        "/usr/local/bin",
                         "/usr/bin/curl",
                         "relative/helper",
                         "/opt/tg\0evil",
@@ -312,8 +313,8 @@ struct GuardianTests {
         #expect(clean.apps[0].id == "valid")
         #expect(clean.apps[0].name == "Valid App")
         #expect(clean.apps[0].bundlePath == "/Applications/Telegram.app")
-        // Note: /usr/local/bin/tg-helper starts with /usr/ so it is protected and filtered out; /opt/homebrew/bin/custom-cli survives
-        #expect(clean.apps[0].extraPaths == ["/opt/homebrew/bin/custom-cli"])
+        // /usr/local/bin/tg-helper and /opt/homebrew/bin/custom-cli survive, while /usr/local/bin container and /usr/bin/curl are filtered out
+        #expect(clean.apps[0].extraPaths == ["/opt/homebrew/bin/custom-cli", "/usr/local/bin/tg-helper"])
         // Non-loopback clashAPIURL rejected
         #expect(clean.clashAPIURL.isEmpty)
         #expect(clean.flushDNSNonce == 0)

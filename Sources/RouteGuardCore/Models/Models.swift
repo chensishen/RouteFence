@@ -128,6 +128,11 @@ public struct ManagedApp: Identifiable, Codable, Hashable, Sendable {
         }
         return result
     }
+
+    /// 是否为命令行工具（非 `.app` 应用包，或 `bundleID` 以 `cli:` 开头）
+    public var isCLITool: Bool {
+        bundleID.hasPrefix("cli:") || !bundlePath.lowercased().hasSuffix(".app")
+    }
 }
 
 // MARK: - Settings

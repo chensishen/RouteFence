@@ -67,8 +67,12 @@ public enum GuardianConfigGenerator: Sendable {
                 appendUnique("PROCESS-PATH-REGEX,\(regex)")
             }
 
-            // 2. PROCESS-NAME-REGEX using AppPathMatcher.processNamePrefix (K1 consistent)
-            if let prefix = AppPathMatcher.processNamePrefix(bundlePath: app.bundlePath, appName: app.name) {
+            // 2. PROCESS-NAME-REGEX using AppPathMatcher.processNamePrefixes (K1 consistent)
+            for prefix in AppPathMatcher.processNamePrefixes(
+                bundlePath: app.bundlePath,
+                extraPaths: app.extraPaths,
+                appName: app.name
+            ) {
                 let nameRegex = AppPathMatcher.processNameRegex(for: prefix)
                 appendUnique("PROCESS-NAME-REGEX,\(nameRegex)")
             }
